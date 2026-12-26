@@ -220,7 +220,7 @@ def run_experiment(args: argparse.Namespace) -> None:
         vocab_size=vocab_size,
         d_sem=64,
         d_syn=16,
-        rank=40,
+        rank=36,
         n_heads=4,
         n_loops=3,
         dropout=0.05,
@@ -259,7 +259,7 @@ def run_experiment(args: argparse.Namespace) -> None:
     tf_params = sum(p.numel() for p in tf.parameters())
 
     print(
-        f"[Stage 2 v2.1: Real Text + Scale-Invariant Loss] Source={source_name} | "
+        f"[Stage 2 v2.3: Scaled Distance + Basin Bias + Syntax Pos] Source={source_name} | "
         f"Tokens={len(tokens):,} | Vocab={vocab_size} (unk={unk_rate * 100:.1f}%) | Device={device}"
     )
     print(f"  MinimalKLM3D    params: {klm_params:,}")
@@ -353,7 +353,7 @@ def run_experiment(args: argparse.Namespace) -> None:
     with torch.no_grad():
         for xv, _ in val_batches:
             v_out = klm(xv)
-            p_sem = v_out["p_sem"]               # [B, T, d_sem]
+            p_sem = v_out["p_pred"]              # [B, T, d_sem] (post-loop apples-to-apples with h_syn)
             h_syn = v_out["h_syn"]               # [B, T, d_syn]
             gates = v_out["reflection_gate"].squeeze(-1)  # [B, T]
 
