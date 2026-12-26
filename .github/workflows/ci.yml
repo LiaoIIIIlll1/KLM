@@ -14,7 +14,7 @@ on:
         type: choice
         options:
           - ubuntu-latest
-          - macos-14
+          - macos-15
       stage1_epochs:
         description: "Stage 1 (3D Physics) training epochs"
         required: false
