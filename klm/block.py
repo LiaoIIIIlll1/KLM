@@ -1,4 +1,4 @@
-"""Core KLM3DBlock: InertiaNet + Error-Correction Attention + Householder Reflection + Symplectic Integrator."""
+"""Core KLM3DBlock: Nonlinear InertiaNet + Error-Correction Attention + Householder Reflection + Symplectic Integrator."""
 
 from typing import Dict, Tuple
 
@@ -21,9 +21,9 @@ class KLM3DBlock(nn.Module):
     """Single Trajectory-Correction Block with 3D orthogonal decoupling.
 
     Pipeline per step (100% causal-parallel during training):
-      1. InertiaNet: lightweight causal depthwise conv extrapolates coarse velocity & position.
+      1. Nonlinear InertiaNet: causal depthwise conv + SiLU extrapolates coarse velocity & position.
       2. Error-Correction Attention: queries history anchors & known past errors using coarse state.
-      3. Householder Reflection Impulse: crisp instantaneous velocity rebound on collision/turn.
+      3. Nonlinear Kinematic Adapter + Householder Reflection Impulse: crisp velocity rebound + smooth drift fix.
       4. Symplectic Update: velocity updated first, then position advances via new velocity.
     """
 
@@ -48,7 +48,7 @@ class KLM3DBlock(nn.Module):
                 f"d_sem + d_syn ({self.d_total}) must be divisible by n_heads ({n_heads})."
             )
 
-        # 1. Lightweight Inertia Predictor (replaces heavy 8*d^2 FFN)
+        # 1. Lightweight Nonlinear Inertia Predictor (replaces heavy 8*d^2 FFN)
         self.inertia_conv = nn.Conv1d(
             d_sem, d_sem, kernel_size=kernel_size, groups=d_sem
         )
@@ -65,14 +65,20 @@ class KLM3DBlock(nn.Module):
             batch_first=True,
         )
 
-        # 3. Reflection Impulse + Smooth Correction Heads
-        self.gate_head = nn.Linear(self.d_total, 1)
-        self.normal_head = nn.Linear(self.d_total, d_sem)
-        self.delta_head = nn.Linear(self.d_total, d_sem)
-        self.syn_head = nn.Linear(self.d_total, d_syn) if d_syn > 0 else None
+        # 3. Compact Nonlinear Kinematic Adapter feeding Reflection & Smooth Correction Heads
+        d_mid = max(16, (3 * self.d_total) // 4)
+        self.corr_mlp = nn.Sequential(
+            nn.LayerNorm(self.d_total),
+            nn.Linear(self.d_total, d_mid),
+            nn.SiLU(),
+        )
+        self.gate_head = nn.Linear(d_mid, 1)
+        self.normal_head = nn.Linear(d_mid, d_sem)
+        self.delta_head = nn.Linear(d_mid, d_sem)
+        self.syn_head = nn.Linear(d_mid, d_syn) if d_syn > 0 else None
 
-        # Zero-init continuous correction gate so inertia dominates early training
-        self.alpha = nn.Parameter(torch.zeros(1))
+        # Non-zero init so semantic axis receives immediate nonlinear correction alongside syntax axis
+        self.alpha = nn.Parameter(torch.full((1,), 0.2))
         # Initialize reflection gate bias negative so collisions/turns fire sparsely at start
         nn.init.constant_(self.gate_head.bias, -2.0)
 
@@ -93,9 +99,9 @@ class KLM3DBlock(nn.Module):
             prev_err: [B, T, d_sem] known historical error p_t - p_hat_t (strictly causal).
             causal_mask: [T, T] bool upper-triangular mask (True = masked out).
         """
-        # Step A: Lightweight causal inertia extrapolation on main trajectory
+        # Step A: Lightweight causal nonlinear inertia extrapolation on main trajectory
         v_in = F.pad(v_sem.transpose(1, 2), (self.pad, 0))
-        a_inertia = self.inertia_proj(self.inertia_conv(v_in).transpose(1, 2))
+        a_inertia = self.inertia_proj(F.silu(self.inertia_conv(v_in).transpose(1, 2)))
         v_hat = v_sem + a_inertia
         p_hat = p_sem + v_hat
 
@@ -118,11 +124,12 @@ class KLM3DBlock(nn.Module):
             need_weights=False,
         )
 
-        # Step C: Householder Reflection Impulse + continuous drift correction
-        g_t = torch.sigmoid(self.gate_head(corr_feat))  # [B, T, 1]
-        n_t = self.normal_head(corr_feat)               # [B, T, d_sem]
+        # Step C: Nonlinear Kinematic Adapter + Householder Reflection Impulse + continuous drift fix
+        corr_h = self.corr_mlp(corr_feat)
+        g_t = torch.sigmoid(self.gate_head(corr_h))  # [B, T, 1]
+        n_t = self.normal_head(corr_h)               # [B, T, d_sem]
         v_ref = householder_reflect(v_hat, n_t)
-        delta_v = self.delta_head(corr_feat)
+        delta_v = self.delta_head(corr_h)
 
         v_next = (1.0 - g_t) * v_hat + g_t * v_ref + self.alpha * delta_v
 
@@ -130,7 +137,7 @@ class KLM3DBlock(nn.Module):
         p_next = p_sem + v_next
 
         if self.syn_head is not None:
-            h_syn_next = h_syn + self.syn_head(corr_feat)
+            h_syn_next = h_syn + self.syn_head(corr_h)
         else:
             h_syn_next = h_syn
 
