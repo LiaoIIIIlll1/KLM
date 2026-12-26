@@ -1,8 +1,4 @@
-"""Stage 1 MVP (v3): 3D Free-Fall + Floor/Wall Bounce with Mini-Batch Rollout Training & 1000-Step Eval.
-
-Uses 4 mini-batches per epoch (100 epochs = 400 optimizer steps) with cosine LR annealing
-for both KLM3DPhysics and BaselineMLP so reflection gating converges cleanly.
-"""
+"""Stage 1 MVP (v3.1): 3D Free-Fall + Floor/Wall Bounce with 12-Step Rollout & Gentle Gate Sparsity."""
 
 import argparse
 import os
@@ -48,12 +44,10 @@ def simulate_3d_bouncing_trajectories(
         vel[:, 2] -= gravity * dt
         pos = pos + vel * dt
 
-        # Floor bounce at z = 0
         hit_floor = pos[:, 2] < 0.0
         pos[hit_floor, 2] = -pos[hit_floor, 2] * restitution
         vel[hit_floor, 2] = -vel[hit_floor, 2] * restitution
 
-        # Wall bounces at x, y = +-box_xy
         for axis in (0, 1):
             hit_pos = pos[:, axis] > box_xy
             pos[hit_pos, axis] = box_xy - (pos[hit_pos, axis] - box_xy) * restitution
@@ -196,7 +190,7 @@ def run_experiment(args: argparse.Namespace) -> None:
     steps_per_epoch = max(1, args.n_train // batch_size)
     total_steps = args.epochs * steps_per_epoch
 
-    print(f"[Stage 1 v3: 3D Physics + Mini-Batch Rollout + Sparse Gate] Device={device}")
+    print(f"[Stage 1 v3.1: 3D Physics + 12-Step Rollout + Gentle Sparse Gate] Device={device}")
     print(f"  KLM3DPhysics params: {klm_params:,} | Total Adam steps: {total_steps}")
     print(f"  BaselineMLP  params: {mlp_params:,}")
 
@@ -205,7 +199,7 @@ def run_experiment(args: argparse.Namespace) -> None:
     sched_klm = torch.optim.lr_scheduler.CosineAnnealingLR(opt_klm, T_max=total_steps, eta_min=3e-4)
     sched_mlp = torch.optim.lr_scheduler.CosineAnnealingLR(opt_mlp, T_max=total_steps, eta_min=3e-4)
 
-    criterion = KLMPhysicsLoss(w_inertia=0.25, bounce_boost=1.5, w_gate_sparse=0.015)
+    criterion = KLMPhysicsLoss(w_inertia=0.25, bounce_boost=2.0, w_gate_sparse=0.001)
 
     roll_ctx = 8
     roll_k = args.train_rollout_k
@@ -258,7 +252,7 @@ def run_experiment(args: argparse.Namespace) -> None:
             opt_klm.step()
             sched_klm.step()
 
-            # --- Train BaselineMLP (same mini-batch + rollout loss) ---
+            # --- Train BaselineMLP ---
             mlp.train()
             opt_mlp.zero_grad()
             pred_mlp = mlp(xb + torch.randn_like(xb) * 0.003)
@@ -291,7 +285,6 @@ def run_experiment(args: argparse.Namespace) -> None:
                 f"(gate={last_gate:.3f}) | MLP 1-step={last_mlp_1s:.5f}"
             )
 
-    # Evaluate reflection gate sparsity on bounce vs free-fall frames
     klm.eval()
     with torch.no_grad():
         val_out = klm(val_t[:, :160, :])
@@ -302,7 +295,6 @@ def run_experiment(args: argparse.Namespace) -> None:
         gate_bounce = float(gates[bounce_mask].mean()) if bounce_mask.any() else 0.0
         gate_free = float(gates[~bounce_mask].mean())
 
-    # Long-horizon autoregressive rollout
     init_ctx = val_t[:, :4, :]
     gt_future = val_t[:, 4 : 4 + args.rollout_steps, :]
     klm_roll = klm.rollout(init_ctx, steps=args.rollout_steps, max_context=16)[:, 4:, :]
@@ -337,12 +329,12 @@ def run_experiment(args: argparse.Namespace) -> None:
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Stage 1 v3: 3D Physics KLM 1000-Step Benchmark")
+    p = argparse.ArgumentParser(description="Stage 1 v3.1: 3D Physics KLM 1000-Step Benchmark")
     p.add_argument("--n-train", type=int, default=128)
     p.add_argument("--batch-size", type=int, default=32)
     p.add_argument("--seq-len", type=int, default=48)
     p.add_argument("--epochs", type=int, default=100)
-    p.add_argument("--train-rollout-k", type=int, default=8)
+    p.add_argument("--train-rollout-k", type=int, default=12)
     p.add_argument("--w-rollout", type=float, default=0.5)
     p.add_argument("--rollout-steps", type=int, default=1000)
     p.add_argument("--plot-path", type=str, default="stage1_3d_rollout.png")
