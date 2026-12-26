@@ -46,6 +46,8 @@ class MinimalKLM3D(nn.Module):
             dropout=config.dropout,
             detach_inertia_for_attn=config.detach_inertia_for_attn,
         )
+        self.out_norm_sem = nn.LayerNorm(config.d_sem)
+        self.out_norm_syn = nn.LayerNorm(config.d_syn) if config.d_syn > 0 else nn.Identity()
         self.tau = nn.Parameter(torch.tensor(float(config.init_temperature)))
 
         # Optional 3D projection head for routing into an external Octree3DStarMap
@@ -99,8 +101,17 @@ class MinimalKLM3D(nn.Module):
             else:
                 prev_err = torch.zeros_like(p_sem_in)
 
-        _, _, coord_table = self.get_coord_table()
-        pred_full = torch.cat([cur_p, cur_syn], dim=-1)
+        sem_table, syn_table, _ = self.get_coord_table()
+        sem_table_n = self.out_norm_sem(sem_table)
+        cur_p_n = self.out_norm_sem(cur_p)
+        if self.config.d_syn > 0:
+            syn_table_n = self.out_norm_syn(syn_table)
+            cur_syn_n = self.out_norm_syn(cur_syn)
+            coord_table = torch.cat([sem_table_n, syn_table_n], dim=-1)
+            pred_full = torch.cat([cur_p_n, cur_syn_n], dim=-1)
+        else:
+            coord_table = sem_table_n
+            pred_full = cur_p_n
         logits = self.distance_logits(pred_full, coord_table)
 
         return {
