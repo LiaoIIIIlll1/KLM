@@ -1,0 +1,101 @@
+name: KLM CI & Benchmark
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "GitHub Actions runner"
+        required: true
+        default: "ubuntu-latest"
+        type: choice
+        options:
+          - ubuntu-latest
+          - macos-14
+      stage1_epochs:
+        description: "Stage 1 (3D Physics) training epochs"
+        required: false
+        default: "60"
+        type: string
+      stage2_steps:
+        description: "Stage 2 (Tiny Text) training steps"
+        required: false
+        default: "150"
+        type: string
+
+jobs:
+  test-and-benchmark:
+    runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            pip install numpy
+            pip install torch --index-url https://download.pytorch.org/whl/cpu
+          else
+            pip install -r requirements.txt
+          fi
+
+      - name: Syntax check
+        run: |
+          python -m py_compile klm/*.py experiments/*.py tests/*.py
+
+      - name: Run unit tests (causality, Householder, Octree, gradients)
+        run: |
+          python -m unittest discover -s tests -v | tee unittest.log
+
+      - name: Stage 1 — 3D Physics Benchmark (KLM3DPhysics vs BaselineMLP)
+        run: |
+          EPOCHS="${{ inputs.stage1_epochs || '60' }}"
+          python experiments/stage1_physics_3d.py --epochs "$EPOCHS" --rollout-steps 120 | tee stage1.log
+
+      - name: Stage 2 — Tiny Text Benchmark (MinimalKLM3D vs TinyTransformer)
+        run: |
+          STEPS="${{ inputs.stage2_steps || '150' }}"
+          python experiments/stage2_text_tiny.py --steps "$STEPS" | tee stage2.log
+
+      - name: Stage 3 — 3D Octree Semantic Star-Map Demo
+        run: |
+          python experiments/stage3_unified_starmap.py | tee stage3.log
+
+      - name: Publish benchmark summary
+        if: always()
+        run: |
+          {
+            echo "## KLM CI & Benchmark Summary"
+            echo ""
+            echo "### Unit Tests"
+            echo '```text'
+            tail -n 20 unittest.log || true
+            echo '```'
+            echo ""
+            echo "### Stage 1: 3D Physics"
+            echo '```text'
+            cat stage1.log || true
+            echo '```'
+            echo ""
+            echo "### Stage 2: Tiny Text"
+            echo '```text'
+            cat stage2.log || true
+            echo '```'
+            echo ""
+            echo "### Stage 3: 3D Octree Star-Map"
+            echo '```text'
+            cat stage3.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
