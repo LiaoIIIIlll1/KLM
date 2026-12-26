@@ -137,13 +137,12 @@ class MinimalKLM3D(nn.Module):
 
 
 class KLM3DPhysics(nn.Module):
-    """Pure 3D physical dynamics engine with nonlinear penetration detection & 3D Householder reflection.
+    """Pure 3D physical dynamics engine with unblocked collision gradients & 3D Householder reflection.
 
-    Architecture:
-      - Full 5-surface boundary clearances (floor z + X/Y walls) plus explicit 3D velocity.
-      - Smooth 3D inertia branch learns continuous acceleration (e.g. gravity).
-      - Nonlinear 2-layer collision MLP inspects explicit penetration depths ReLU(-clearances)
-        to fire sparse 3D Householder reflection + learnable restitution right on impact frames.
+    Fixes:
+      - Uses Straight-Through boundary projection (or eval-only clamp) so floor/wall penetration
+        never zeroes out autograd gradients on collision frames.
+      - Neutral gate bias (0.0) prevents chicken-and-egg dead-gate collapse when learning normals.
     """
 
     def __init__(
@@ -190,8 +189,8 @@ class KLM3DPhysics(nn.Module):
         self.phys_delta_head = nn.Linear(phys_mid, 3)
         self.alpha_phys = nn.Parameter(torch.zeros(1))
 
-        # Sparse collision prior + elastic restitution prior (~0.90)
-        nn.init.constant_(self.phys_gate_head.bias, -2.5)
+        # Neutral gate init (0.0 -> g=0.5) so normal_head gets immediate gradient on bounce frames
+        nn.init.constant_(self.phys_gate_head.bias, 0.0)
         nn.init.constant_(self.phys_restitution_head.bias, 2.2)
 
     def _boundary_clearances(self, pos: torch.Tensor) -> torch.Tensor:
@@ -214,7 +213,7 @@ class KLM3DPhysics(nn.Module):
         return torch.cat([pos, vel, clearances], dim=-1)
 
     def _project_bounds(self, pos: torch.Tensor) -> torch.Tensor:
-        """Hard symplectic boundary projection (100% out-of-place for PyTorch autograd)."""
+        """Hard symplectic boundary projection (eval only; never zeroes training gradients)."""
         x, y, z = pos[..., 0], pos[..., 1], pos[..., 2]
         if self.box_xy is not None:
             x = x.clamp(-self.box_xy, self.box_xy)
@@ -274,8 +273,10 @@ class KLM3DPhysics(nn.Module):
         v_ref_3d = r_phys * householder_reflect(v_coarse_3d, n_phys)
         v_final_3d = (1.0 - g_phys) * v_coarse_3d + g_phys * v_ref_3d + self.alpha_phys * delta_phys
 
-        # Step 3: Symplectic position update + hard boundary projection
-        pos_pred = self._project_bounds(pos_in + v_final_3d)
+        # Step 3: Symplectic position update
+        # Only hard-clamp during eval/rollout; during training leave unclamped so z < 0 keeps full gradient!
+        pos_raw = pos_in + v_final_3d
+        pos_pred = pos_raw if self.training else self._project_bounds(pos_raw)
 
         return {
             "pos_pred": pos_pred,
