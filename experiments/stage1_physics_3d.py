@@ -1,15 +1,12 @@
-"""Stage 1 MVP (v2): 3D Free-Fall + Floor/Wall Bounce with Multi-Step Rollout Loss & 1000-Step Eval.
+"""Stage 1 MVP (v3): 3D Free-Fall + Floor/Wall Bounce with Mini-Batch Rollout Training & 1000-Step Eval.
 
-Compares KLM3DPhysics (Householder Reflection + Symplectic Integrator) against a
-parameter-matched Baseline MLP under identical single-step + multi-step rollout training,
-evaluates 120-step and 1000-step autoregressive rollouts, measures reflection gate
-sparsity on bounce vs free-fall frames, and optionally exports a 3D trajectory plot.
+Uses 4 mini-batches per epoch (100 epochs = 400 optimizer steps) with cosine LR annealing
+for both KLM3DPhysics and BaselineMLP so reflection gating converges cleanly.
 """
 
 import argparse
 import os
 import sys
-from typing import Optional
 
 import numpy as np
 
@@ -93,7 +90,6 @@ def save_rollout_plot(
     fig = plt.figure(figsize=(15, 4.8), dpi=140)
     fig.suptitle(f"KLM3DPhysics vs BaselineMLP — {T}-Step Autoregressive 3D Rollout", fontsize=12)
 
-    # Panel 1: 3D Trajectory (first 250 steps for visual clarity)
     ax1 = fig.add_subplot(1, 3, 1, projection="3d")
     vis_n = min(250, T)
     ax1.plot(gt[:vis_n, 0], gt[:vis_n, 1], gt[:vis_n, 2], label="Ground Truth", color="#1f77b4", lw=1.8)
@@ -109,7 +105,6 @@ def save_rollout_plot(
     ax1.set_zlim(-0.2, max(3.6, float(gt[:, 2].max()) + 0.3))
     ax1.legend(fontsize=8, loc="upper right")
 
-    # Panel 2: Z-height over full horizon (e.g. 1000 steps)
     ax2 = fig.add_subplot(1, 3, 2)
     ax2.plot(t_axis, gt[:, 2], label="Ground Truth Z", color="#1f77b4", lw=1.3)
     ax2.plot(t_axis, klm_pred[:, 2], label="KLM3DPhysics Z", color="#2ca02c", lw=1.2, ls="--")
@@ -122,7 +117,6 @@ def save_rollout_plot(
     ax2.grid(alpha=0.25)
     ax2.legend(fontsize=8)
 
-    # Panel 3: Reflection Gate g_t vs Ground-Truth Z (first 150 steps)
     ax3 = fig.add_subplot(1, 3, 3)
     g_n = min(150, len(gate_trace), T)
     ax3.plot(np.arange(g_n), gt[:g_n, 2], label="GT Height Z", color="#1f77b4", lw=1.4)
@@ -198,96 +192,117 @@ def run_experiment(args: argparse.Namespace) -> None:
     mlp = BaselineMLP().to(device)
     mlp_params = sum(p.numel() for p in mlp.parameters())
 
-    print(f"[Stage 1 v2: 3D Physics + Multi-Step Rollout Loss] Device={device}")
-    print(f"  KLM3DPhysics params: {klm_params:,}")
+    batch_size = min(args.batch_size, args.n_train)
+    steps_per_epoch = max(1, args.n_train // batch_size)
+    total_steps = args.epochs * steps_per_epoch
+
+    print(f"[Stage 1 v3: 3D Physics + Mini-Batch Rollout + Sparse Gate] Device={device}")
+    print(f"  KLM3DPhysics params: {klm_params:,} | Total Adam steps: {total_steps}")
     print(f"  BaselineMLP  params: {mlp_params:,}")
 
-    opt_klm = torch.optim.AdamW(klm.parameters(), lr=3e-3, weight_decay=1e-4)
-    opt_mlp = torch.optim.AdamW(mlp.parameters(), lr=3e-3, weight_decay=1e-4)
-    criterion = KLMPhysicsLoss(w_inertia=0.25)
+    opt_klm = torch.optim.AdamW(klm.parameters(), lr=5e-3, weight_decay=1e-4)
+    opt_mlp = torch.optim.AdamW(mlp.parameters(), lr=5e-3, weight_decay=1e-4)
+    sched_klm = torch.optim.lr_scheduler.CosineAnnealingLR(opt_klm, T_max=total_steps, eta_min=3e-4)
+    sched_mlp = torch.optim.lr_scheduler.CosineAnnealingLR(opt_mlp, T_max=total_steps, eta_min=3e-4)
 
-    x_train = train_t[:, :-1, :]
-    y_train = train_t[:, 1:, :]
+    criterion = KLMPhysicsLoss(w_inertia=0.25, bounce_boost=1.5, w_gate_sparse=0.015)
+
     roll_ctx = 8
     roll_k = args.train_rollout_k
-    warmup_epochs = max(1, args.epochs // 3)
+    warmup_epochs = max(1, args.epochs // 4)
 
     for epoch in range(1, args.epochs + 1):
-        # Curriculum: teacher-forcing warmup -> add differentiable multi-step rollout loss
+        perm = torch.randperm(args.n_train, device=device)
         use_rollout = (epoch > warmup_epochs) and (roll_k > 0) and (args.seq_len >= roll_ctx + roll_k)
-        if use_rollout:
-            max_start = args.seq_len - roll_ctx - roll_k
-            s0 = int(torch.randint(0, max_start + 1, (1,)).item())
-            sub = train_t[:64, s0 : s0 + roll_ctx + roll_k, :]
-            roll_tgt = sub[:, roll_ctx:, :]
-        else:
-            sub = None
-            roll_tgt = None
 
-        # --- Train KLM3DPhysics ---
-        klm.train()
-        opt_klm.zero_grad()
-        out_klm = klm(x_train, noise_std=0.005)
-        loss_dict = criterion(out_klm, y_train)
-        total_klm = loss_dict["loss"]
+        last_klm_1s = 0.0
+        last_klm_roll = 0.0
+        last_gate = 0.0
+        last_mlp_1s = 0.0
 
-        if use_rollout and sub is not None:
-            ctx = sub[:, :roll_ctx, :]
-            preds = []
-            for _ in range(roll_k):
-                nxt = klm(ctx[:, -roll_ctx:, :])["pos_pred"][:, -1:, :]
-                preds.append(nxt)
-                ctx = torch.cat([ctx, nxt], dim=1)
-            loss_klm_roll = F.mse_loss(torch.cat(preds, dim=1), roll_tgt)
-            total_klm = total_klm + args.w_rollout * loss_klm_roll
-        else:
-            loss_klm_roll = torch.tensor(0.0, device=device)
+        for b_idx in range(steps_per_epoch):
+            idx = perm[b_idx * batch_size : (b_idx + 1) * batch_size]
+            batch = train_t[idx]
+            xb, yb = batch[:, :-1, :], batch[:, 1:, :]
 
-        total_klm.backward()
-        torch.nn.utils.clip_grad_norm_(klm.parameters(), 1.0)
-        opt_klm.step()
+            if use_rollout:
+                max_start = args.seq_len - roll_ctx - roll_k
+                s0 = int(torch.randint(0, max_start + 1, (1,)).item())
+                sub = batch[:, s0 : s0 + roll_ctx + roll_k, :]
+                roll_tgt = sub[:, roll_ctx:, :]
+            else:
+                sub = None
+                roll_tgt = None
 
-        # --- Train BaselineMLP (same rollout loss for fair comparison) ---
-        mlp.train()
-        opt_mlp.zero_grad()
-        pred_mlp = mlp(x_train + torch.randn_like(x_train) * 0.005)
-        loss_mlp = F.mse_loss(pred_mlp[:, 1:, :], y_train[:, 1:, :])
-        total_mlp = loss_mlp
+            # --- Train KLM3DPhysics ---
+            klm.train()
+            opt_klm.zero_grad()
+            out_klm = klm(xb, noise_std=0.003)
+            loss_dict = criterion(out_klm, yb)
+            total_klm = loss_dict["loss"]
 
-        if use_rollout and sub is not None:
-            m_ctx = sub[:, :roll_ctx, :]
-            m_preds = []
-            for _ in range(roll_k):
-                nxt_m = mlp(m_ctx[:, -4:, :])[:, -1:, :]
-                m_preds.append(nxt_m)
-                m_ctx = torch.cat([m_ctx, nxt_m], dim=1)
-            total_mlp = total_mlp + args.w_rollout * F.mse_loss(torch.cat(m_preds, dim=1), roll_tgt)
+            if use_rollout and sub is not None:
+                ctx = sub[:, :roll_ctx, :]
+                preds = []
+                for _ in range(roll_k):
+                    nxt = klm(ctx[:, -roll_ctx:, :])["pos_pred"][:, -1:, :]
+                    preds.append(nxt)
+                    ctx = torch.cat([ctx, nxt], dim=1)
+                loss_klm_roll = F.mse_loss(torch.cat(preds, dim=1), roll_tgt)
+                total_klm = total_klm + args.w_rollout * loss_klm_roll
+            else:
+                loss_klm_roll = torch.tensor(0.0, device=device)
 
-        total_mlp.backward()
-        torch.nn.utils.clip_grad_norm_(mlp.parameters(), 1.0)
-        opt_mlp.step()
+            total_klm.backward()
+            torch.nn.utils.clip_grad_norm_(klm.parameters(), 1.0)
+            opt_klm.step()
+            sched_klm.step()
+
+            # --- Train BaselineMLP (same mini-batch + rollout loss) ---
+            mlp.train()
+            opt_mlp.zero_grad()
+            pred_mlp = mlp(xb + torch.randn_like(xb) * 0.003)
+            loss_mlp = F.mse_loss(pred_mlp[:, 1:, :], yb[:, 1:, :])
+            total_mlp = loss_mlp
+
+            if use_rollout and sub is not None:
+                m_ctx = sub[:, :roll_ctx, :]
+                m_preds = []
+                for _ in range(roll_k):
+                    nxt_m = mlp(m_ctx[:, -4:, :])[:, -1:, :]
+                    m_preds.append(nxt_m)
+                    m_ctx = torch.cat([m_ctx, nxt_m], dim=1)
+                total_mlp = total_mlp + args.w_rollout * F.mse_loss(torch.cat(m_preds, dim=1), roll_tgt)
+
+            total_mlp.backward()
+            torch.nn.utils.clip_grad_norm_(mlp.parameters(), 1.0)
+            opt_mlp.step()
+            sched_mlp.step()
+
+            last_klm_1s = loss_dict["loss_final"].item()
+            last_klm_roll = loss_klm_roll.item()
+            last_gate = out_klm["reflection_gate"].mean().item()
+            last_mlp_1s = loss_mlp.item()
 
         if epoch % max(1, args.epochs // 5) == 0 or epoch == args.epochs:
             print(
                 f"  Epoch {epoch:3d}/{args.epochs} | "
-                f"KLM 1-step={loss_dict['loss_final'].item():.5f} "
-                f"roll={loss_klm_roll.item():.5f} "
-                f"(gate={out_klm['reflection_gate'].mean().item():.3f}) | "
-                f"MLP 1-step={loss_mlp.item():.5f}"
+                f"KLM 1-step={last_klm_1s:.5f} roll={last_klm_roll:.5f} "
+                f"(gate={last_gate:.3f}) | MLP 1-step={last_mlp_1s:.5f}"
             )
 
-    # Evaluate reflection gate sparsity on bounce vs free-fall frames (teacher-forced on val)
+    # Evaluate reflection gate sparsity on bounce vs free-fall frames
     klm.eval()
     with torch.no_grad():
         val_out = klm(val_t[:, :160, :])
-        gates = val_out["reflection_gate"].squeeze(-1).cpu().numpy()  # [B, 160]
-        vz = np.diff(val_np[:, :160, 2], axis=1)                      # [B, 159]
+        gates = val_out["reflection_gate"].squeeze(-1).cpu().numpy()
+        vz = np.diff(val_np[:, :160, 2], axis=1)
         bounce_mask = np.zeros((val_np.shape[0], 160), dtype=bool)
         bounce_mask[:, 1:-1] = (vz[:, :-1] < 0.0) & (vz[:, 1:] > 0.0)
         gate_bounce = float(gates[bounce_mask].mean()) if bounce_mask.any() else 0.0
         gate_free = float(gates[~bounce_mask].mean())
 
-    # Long-horizon autoregressive rollout (up to 1000 steps)
+    # Long-horizon autoregressive rollout
     init_ctx = val_t[:, :4, :]
     gt_future = val_t[:, 4 : 4 + args.rollout_steps, :]
     klm_roll = klm.rollout(init_ctx, steps=args.rollout_steps, max_context=16)[:, 4:, :]
@@ -322,8 +337,9 @@ def run_experiment(args: argparse.Namespace) -> None:
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Stage 1 v2: 3D Physics KLM 1000-Step Benchmark")
+    p = argparse.ArgumentParser(description="Stage 1 v3: 3D Physics KLM 1000-Step Benchmark")
     p.add_argument("--n-train", type=int, default=128)
+    p.add_argument("--batch-size", type=int, default=32)
     p.add_argument("--seq-len", type=int, default=48)
     p.add_argument("--epochs", type=int, default=100)
     p.add_argument("--train-rollout-k", type=int, default=8)
