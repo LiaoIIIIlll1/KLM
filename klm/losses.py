@@ -1,4 +1,4 @@
-"""Loss functions for KLM: dual-stage Boosting supervision, orthogonality, and bounce-weighted physics loss."""
+"""Loss functions for KLM: dual-stage Boosting supervision, orthogonality, and sparse-gate physics loss."""
 
 from typing import Dict
 
@@ -32,28 +32,24 @@ class KLMTextLoss(nn.Module):
         p_hat = outputs["p_hat"]        # [B, T, d_sem]
         p_sem = outputs["p_sem"]        # [B, T, d_sem]
 
-        # 1. Final token prediction loss (Error-Correction Attention + Reflection)
         loss_final = F.cross_entropy(
             logits.reshape(-1, logits.size(-1)),
             target_ids.reshape(-1),
         )
 
-        # 2. Inertia supervision: coarse prediction at t should match real coordinate at t+1
         if p_hat.size(1) > 1:
             loss_inertia = F.mse_loss(p_hat[:, :-1, :], p_sem[:, 1:, :].detach())
         else:
             loss_inertia = torch.zeros_like(loss_final)
 
-        # 3. Orthogonality penalty between semantic and syntax projection subspaces
         if emb_syn_weight.numel() > 0:
             sem_norm = F.normalize(emb_sem_weight, dim=-1, eps=1e-6)
             syn_norm = F.normalize(emb_syn_weight, dim=-1, eps=1e-6)
-            gram = torch.matmul(sem_norm, syn_norm.T)  # [d_sem, d_syn]
+            gram = torch.matmul(sem_norm, syn_norm.T)
             loss_ortho = (gram ** 2).mean()
         else:
             loss_ortho = torch.zeros_like(loss_final)
 
-        # 4. Mild second-order trajectory smoothness on semantic coordinates
         if p_sem.size(1) > 2:
             v = p_sem[:, 1:, :] - p_sem[:, :-1, :]
             a = v[:, 1:, :] - v[:, :-1, :]
@@ -77,23 +73,28 @@ class KLMTextLoss(nn.Module):
 
 
 class KLMPhysicsLoss(nn.Module):
-    """Dual-stage 3D trajectory loss with automatic bounce-frame upweighting.
+    """Dual-stage 3D trajectory loss with bounce upweighting & free-fall gate sparsity.
 
-    Free-fall frames make up >90% of a trajectory; upweighting high-acceleration
-    collision frames forces the Householder reflection gate to fire cleanly on bounces.
+    - Upweights high-acceleration bounce frames so the Householder reflection fires sharply.
+    - Penalizes residual gate activation during smooth free-fall so mid-air velocity has zero damping.
     """
 
-    def __init__(self, w_inertia: float = 0.25, bounce_boost: float = 1.5) -> None:
+    def __init__(
+        self,
+        w_inertia: float = 0.25,
+        bounce_boost: float = 1.5,
+        w_gate_sparse: float = 0.015,
+    ) -> None:
         super().__init__()
         self.w_inertia = w_inertia
         self.bounce_boost = bounce_boost
+        self.w_gate_sparse = w_gate_sparse
 
     def forward(
         self,
         outputs: Dict[str, torch.Tensor],
         target_pos: torch.Tensor,
     ) -> Dict[str, torch.Tensor]:
-        # Skip index 0 where initial finite-difference velocity is zero
         pred = outputs["pos_pred"][:, 1:, :]
         coarse = outputs["pos_coarse"][:, 1:, :]
         tgt = target_pos[:, 1:, :]
@@ -104,17 +105,26 @@ class KLMPhysicsLoss(nn.Module):
             acc = F.pad(dv[:, 1:, :] - dv[:, :-1, :], (0, 0, 1, 1))
             acc_mag = acc.norm(dim=-1, keepdim=True)
             med = acc_mag.median().clamp_min(1e-4)
-            # Smooth gravity frames have ratio ~1.0 (weight=1.0); bounces spike >3x (weight up to 16x)
-            bounce_weight = 1.0 + self.bounce_boost * F.relu(acc_mag / med - 2.0).clamp_max(10.0)
+            ratio = acc_mag / med
+            bounce_weight = 1.0 + self.bounce_boost * F.relu(ratio - 2.0).clamp_max(10.0)
+            is_smooth = (ratio < 2.0).to(pred.dtype)
             loss_final = (sq_err * bounce_weight).mean()
         else:
+            is_smooth = torch.ones_like(pred[..., :1])
             loss_final = sq_err.mean()
 
-        # Keep inertia supervision unweighted so coarse branch focuses purely on smooth gravity
+        # Push free-fall reflection gate cleanly to 0 while leaving bounce frames unrestricted
+        gate = outputs.get("reflection_gate")
+        if gate is not None and self.w_gate_sparse > 0.0:
+            loss_gate = (gate[:, 1:, :] * is_smooth).mean()
+        else:
+            loss_gate = torch.zeros_like(loss_final)
+
         loss_inertia = F.mse_loss(coarse, tgt)
-        total = loss_final + self.w_inertia * loss_inertia
+        total = loss_final + self.w_inertia * loss_inertia + self.w_gate_sparse * loss_gate
         return {
             "loss": total,
             "loss_final": loss_final.detach(),
             "loss_inertia": loss_inertia.detach(),
+            "loss_gate": loss_gate.detach(),
         }
