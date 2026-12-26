@@ -1,5 +1,9 @@
 # KLM Stage 3 实验结果报告：连续语义演化 + 外部 3D 八叉树星图端到端闭环
 
+<p align="right">
+  <a href="en/Stage3_Unified_StarMap_Results.md">English</a> | <strong>简体中文</strong>
+</p>
+
 **实验目标**：将 `KLMUnifiedStarMap`（`KLMLatentTrajectory` + 度量对齐 3D 星图投影头）与 `Octree3DStarMap` 真正打通为端到端闭环，在真实文本检索、万级冷门事实扩容与空间剪枝效率三个维度验证 KLM 的第四大核心主张——**权重 0% 存冷门事实，100% 学动力学与 3D 寻路**。
 
 ---

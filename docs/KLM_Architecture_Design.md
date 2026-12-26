@@ -1,5 +1,9 @@
 # KLM（Kinematic Language Model）架构设计文档（v2 · 3D 动力学版）
 
+<p align="right">
+  <a href="en/KLM_Architecture_Design.md">English</a> | <strong>简体中文</strong>
+</p>
+
 > **核心定位**：以 **3D 正交解耦坐标空间** 为底座，用“轻量惯性外推 + 偏差注意力与反射冲量 + 辛积分与流形吸附 + 3D 外部语义星图”重构 Transformer，将文字生成与 3D 物理空间推演统一为连续空间中的动力学轨迹预测，用极小参数实现高知识与推理密度。
 
 ## 一、问题起源与核心动机
