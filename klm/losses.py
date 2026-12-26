@@ -1,4 +1,4 @@
-"""Loss functions for KLM: dual-stage Boosting supervision, orthogonality, and sparse-gate physics loss."""
+"""Loss functions for KLM: scale-invariant Boosting supervision, orthogonality, and sparse-gate physics loss."""
 
 from typing import Dict
 
@@ -8,13 +8,17 @@ import torch.nn.functional as F
 
 
 class KLMTextLoss(nn.Module):
-    """Dual-stage Boosting loss + orthogonal decoupling + manifold smoothness for MinimalKLM3D."""
+    """Scale-invariant dual-stage Boosting loss + orthogonal decoupling + manifold smoothness.
+
+    Using unit-normalized cosine inertia and unit-sphere curvature prevents the optimizer
+    from shrinking the semantic subspace norm (||p_sem|| -> 0) to cheat auxiliary losses.
+    """
 
     def __init__(
         self,
-        w_inertia: float = 0.25,
+        w_inertia: float = 0.10,
         w_ortho: float = 0.05,
-        w_smooth: float = 0.01,
+        w_smooth: float = 0.005,
     ) -> None:
         super().__init__()
         self.w_inertia = w_inertia
@@ -37,8 +41,11 @@ class KLMTextLoss(nn.Module):
             target_ids.reshape(-1),
         )
 
+        # Scale-invariant cosine inertia loss (blocks ||p_sem|| shrinkage shortcut)
         if p_hat.size(1) > 1:
-            loss_inertia = F.mse_loss(p_hat[:, :-1, :], p_sem[:, 1:, :].detach())
+            p_hat_n = F.normalize(p_hat[:, :-1, :], dim=-1, eps=1e-6)
+            p_tgt_n = F.normalize(p_sem[:, 1:, :].detach(), dim=-1, eps=1e-6)
+            loss_inertia = (1.0 - (p_hat_n * p_tgt_n).sum(dim=-1)).mean()
         else:
             loss_inertia = torch.zeros_like(loss_final)
 
@@ -50,8 +57,10 @@ class KLMTextLoss(nn.Module):
         else:
             loss_ortho = torch.zeros_like(loss_final)
 
+        # Scale-invariant unit-sphere trajectory curvature smoothness
         if p_sem.size(1) > 2:
-            v = p_sem[:, 1:, :] - p_sem[:, :-1, :]
+            u = F.normalize(p_sem, dim=-1, eps=1e-6)
+            v = u[:, 1:, :] - u[:, :-1, :]
             a = v[:, 1:, :] - v[:, :-1, :]
             loss_smooth = (a ** 2).mean()
         else:
