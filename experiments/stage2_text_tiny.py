@@ -230,9 +230,9 @@ def run_experiment(args: argparse.Namespace) -> None:
 
     # 2. Parameter-matched TinyTransformer baseline (~80k params)
     class TinyTransformer(nn.Module):
-        def __init__(self, v_size: int, d_model: int = 48, n_heads: int = 4) -> None:
+        def __init__(self, vocab_size: int, d_model: int = 48, n_heads: int = 4) -> None:
             super().__init__()
-            self.emb = nn.Embedding(v_size, d_model)
+            self.emb = nn.Embedding(vocab_size, d_model)
             self.pos = nn.Embedding(args.block_size, d_model)
             layer = nn.TransformerEncoderLayer(
                 d_model=d_model,
@@ -245,7 +245,7 @@ def run_experiment(args: argparse.Namespace) -> None:
             self.enc = nn.TransformerEncoder(
                 layer, num_layers=1, enable_nested_tensor=False
             )
-            self.head = nn.Linear(d_model, v_size)
+            self.head = nn.Linear(d_model, vocab_size)
 
         def forward(self, x_ids: torch.Tensor) -> torch.Tensor:
             _, seq_len = x_ids.shape
