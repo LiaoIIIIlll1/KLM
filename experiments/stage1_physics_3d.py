@@ -346,7 +346,7 @@ def run_experiment(args: argparse.Namespace) -> None:
         report_horizon(args.rollout_steps)
     print(f"  [Reflection Gate Sparsity] Free-fall mean={gate_free:.4f} | Bounce mean={gate_bounce:.4f} (ratio={gate_bounce/max(gate_free,1e-6):.1f}x)")
     print("  [Learned 5-Surface Unit Normals (floor, +x, -x, +y, -y)]:")
-    for name, vec in zip(("floor", "+x", "-x", "+y", "-y"), learned_normals):
+    for name, vec in zip(("floor", "+x", "-x", "+y", "-y"), learned_normals, strict=True):
         print(f"    {name:5s}: [{vec[0]:+.3f}, {vec[1]:+.3f}, {vec[2]:+.3f}]")
 
     if args.plot_path:

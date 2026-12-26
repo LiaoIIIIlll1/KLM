@@ -37,11 +37,11 @@ FALLBACK_CORPUS = (
 def load_text(data_path: str, cache_path: str, offline: bool) -> Tuple[str, str]:
     """Load local text, cached TinyShakespeare, downloaded TinyShakespeare, or offline fallback."""
     if data_path:
-        with open(data_path, "r", encoding="utf-8") as f:
+        with open(data_path, encoding="utf-8") as f:
             return f.read(), f"local:{data_path}"
 
     if os.path.exists(cache_path) and os.path.getsize(cache_path) > 10_000:
-        with open(cache_path, "r", encoding="utf-8") as f:
+        with open(cache_path, encoding="utf-8") as f:
             return f.read(), f"cached:{cache_path}"
 
     if not offline:

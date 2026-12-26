@@ -3,7 +3,10 @@
 from .config import KLMConfig, PatchKLMConfig
 from .octree_starmap import Octree3DStarMap, StarMapEntry, StarMapNode
 
+__version__ = "0.3.0"
+
 __all__ = [
+    "__version__",
     "KLMConfig",
     "PatchKLMConfig",
     "Octree3DStarMap",

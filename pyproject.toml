@@ -1,0 +1,86 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "klm"
+version = "0.3.0"
+description = "KLM (Kinematic Language Model): Unified 3D continuous dynamics, symplectic integration, Householder reflection, Multi-Token patching, and Octree 3D Star-Map."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [
+    { name = "LiaoIIIIlll1" },
+]
+keywords = [
+    "deep-learning",
+    "pytorch",
+    "kinematic-language-model",
+    "symplectic-integrator",
+    "householder-reflection",
+    "multi-token-prediction",
+    "octree",
+    "neural-physics",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "torch>=2.0.0",
+    "numpy>=1.24.0",
+]
+
+[project.optional-dependencies]
+plot = [
+    "matplotlib>=3.7.0",
+]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.8.0",
+    "pyyaml>=6.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/LiaoIIIIlll1/KLM"
+Repository = "https://github.com/LiaoIIIIlll1/KLM"
+Issues = "https://github.com/LiaoIIIIlll1/KLM/issues"
+
+[tool.setuptools.packages.find]
+include = ["klm*"]
+
+[tool.setuptools.package-data]
+klm = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+src = ["klm", "experiments", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = [
+    "E501",   # Allow descriptive comments / long benchmark print lines
+    "E402",   # Experiments add repo root to sys.path for standalone execution
+    "UP006",  # Keep explicit typing imports for readability across Python 3.10+
+    "UP007",  # Keep Optional[...] annotations compatible with existing style
+    "UP035",  # Keep typing.Dict/List/Tuple consistency
+    "UP037",  # Keep quoted forward-reference annotations safe without future import
+    "UP045",  # Keep Optional[...] annotations consistent across codebase
+]
+
+[tool.ruff.lint.per-file-ignores]
+"klm/__init__.py" = ["F401"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["klm", "experiments"]

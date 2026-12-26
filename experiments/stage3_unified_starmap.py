@@ -199,7 +199,7 @@ def run_experiment(args: argparse.Namespace) -> None:
         return 0.15 * loss_land + 0.60 * loss_mds + 0.15 * loss_nce
 
     ctx_len = 24
-    for step in range(1, args.steps + 1):
+    for _step in range(1, args.steps + 1):
         win = sample_windows(train_lat, ctx_len + 1, args.batch_size)
         x_in, y_tgt = win[:, :ctx_len], win[:, 1 : ctx_len + 1]
 
@@ -238,7 +238,7 @@ def run_experiment(args: argparse.Namespace) -> None:
     val_coords_klm = klm.index_latents(starmap_klm, val_lat, val_keys, val_texts)
     with torch.no_grad():
         val_coords_tf = tf.encode_3d(val_lat).cpu().numpy()
-    for coord, key, txt in zip(val_coords_tf, val_keys, val_texts):
+    for coord, key, txt in zip(val_coords_tf, val_keys, val_texts, strict=True):
         starmap_tf.insert(tuple(coord.tolist()), key, txt)
 
     eval_rng = np.random.default_rng(args.seed + 303)
@@ -254,7 +254,7 @@ def run_experiment(args: argparse.Namespace) -> None:
         tgt_ids: List[int],
     ) -> Tuple[float, float, float]:
         r5_3d = r20_3d = r5_c2f = r20_c2f = mrr_c2f = 0.0
-        for pt, pvec, tid in zip(landing_3d, pred_sem, tgt_ids):
+        for pt, pvec, tid in zip(landing_3d, pred_sem, tgt_ids, strict=True):
             # Stage 1: Octree3DStarMap prunes 95%+ of the 2,099 stars to top-64 local octant candidates
             hits_64 = starmap.query_nearest(tuple(pt.tolist()), k=64)
             hit_keys_3d = [e.key for _, e in hits_64]
@@ -400,7 +400,7 @@ def run_experiment(args: argparse.Namespace) -> None:
         with torch.no_grad():
             land = nav3d(torch.from_numpy(q_in).to(device))[:, -1, :].cpu().numpy()
         hits_top5 = 0
-        for pt_pred, fid in zip(land, q_idx):
+        for pt_pred, fid in zip(land, q_idx, strict=True):
             res = galaxy.query_nearest(tuple(pt_pred.tolist()), k=5)
             if f"fact_{fid}" in [e.key for _, e in res]:
                 hits_top5 += 1
