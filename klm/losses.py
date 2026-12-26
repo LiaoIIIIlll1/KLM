@@ -82,14 +82,13 @@ class KLMTextLoss(nn.Module):
 
 
 class KLMPhysicsLoss(nn.Module):
-    """Decoupled 3D trajectory loss with smooth-only inertia supervision & bounce upweighting.
+    """Decoupled 3D trajectory loss with smooth-only inertia supervision & gravity purity penalty.
 
-    Crucial architectural fix over v3.1:
-      Supervising pos_coarse on bounce frames previously forced the inertia branch to
-      pre-bounce before hitting walls, zeroing out boundary penetration signals and killing
-      reflection gate selectivity. Masking loss_inertia strictly to smooth free-fall frames
-      lets InertiaNet learn exact gravity while letting pos_coarse naturally penetrate
-      boundaries on impact frames to fire the 3D Householder reflection operator.
+    Masking loss_inertia strictly to smooth free-fall frames lets InertiaNet learn exact
+    gravity while letting pos_coarse naturally penetrate boundaries on impact frames to
+    fire the 3D Householder reflection operator. The gentle w_acc_resid term encourages
+    uniform external forces (like gravity) to converge cleanly into base_acc rather than
+    noisy state-dependent perturbations.
     """
 
     def __init__(
@@ -97,11 +96,13 @@ class KLMPhysicsLoss(nn.Module):
         w_inertia: float = 2.0,
         bounce_boost: float = 10.0,
         w_gate_sparse: float = 0.02,
+        w_acc_resid: float = 0.0,
     ) -> None:
         super().__init__()
         self.w_inertia = w_inertia
         self.bounce_boost = bounce_boost
         self.w_gate_sparse = w_gate_sparse
+        self.w_acc_resid = w_acc_resid
 
     def forward(
         self,
@@ -153,10 +154,22 @@ class KLMPhysicsLoss(nn.Module):
         else:
             loss_gate = torch.zeros_like(loss_final)
 
-        total = loss_final + self.w_inertia * loss_inertia + self.w_gate_sparse * loss_gate
+        resid_acc = outputs.get("residual_acc")
+        if resid_acc is not None and self.w_acc_resid > 0.0:
+            loss_resid = (resid_acc[:, 1:, :] ** 2).mean()
+        else:
+            loss_resid = torch.zeros_like(loss_final)
+
+        total = (
+            loss_final
+            + self.w_inertia * loss_inertia
+            + self.w_gate_sparse * loss_gate
+            + self.w_acc_resid * loss_resid
+        )
         return {
             "loss": total,
             "loss_final": loss_final.detach(),
             "loss_inertia": loss_inertia.detach(),
             "loss_gate": loss_gate.detach(),
+            "loss_resid": loss_resid.detach(),
         }

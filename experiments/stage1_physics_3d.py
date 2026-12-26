@@ -325,7 +325,11 @@ def run_experiment(args: argparse.Namespace) -> None:
 
     init_ctx = val_t[:, :4, :]
     gt_future = val_t[:, 4 : 4 + args.rollout_steps, :]
+    import time
+
+    t0 = time.perf_counter()
     klm_roll = klm.rollout(init_ctx, steps=args.rollout_steps, max_context=16)[:, 4:, :]
+    klm_roll_ms = (time.perf_counter() - t0) * 1000.0
     mlp_roll = mlp.rollout(init_ctx, steps=args.rollout_steps)[:, 4:, :]
 
     def report_horizon(h: int) -> None:
@@ -344,7 +348,15 @@ def run_experiment(args: argparse.Namespace) -> None:
         report_horizon(horizon)
     if args.rollout_steps not in (20, 120):
         report_horizon(args.rollout_steps)
+    print(f"  [KV-Cached Rollout Latency] {args.rollout_steps} steps x {val_t.size(0)} trajs: {klm_roll_ms:.1f} ms")
     print(f"  [Reflection Gate Sparsity] Free-fall mean={gate_free:.4f} | Bounce mean={gate_bounce:.4f} (ratio={gate_bounce/max(gate_free,1e-6):.1f}x)")
+    g_acc = klm.base_acc.detach().cpu().tolist()
+    free_resid = val_out["residual_acc"].detach().cpu().numpy()[~bounce_mask].mean(axis=0)
+    eff_g = [g_acc[i] + float(free_resid[i]) for i in range(3)]
+    print(
+        f"  [Learned Free-Fall Gravity] base_acc=[{g_acc[0]:+.5f}, {g_acc[1]:+.5f}, {g_acc[2]:+.5f}] | "
+        f"effective=[{eff_g[0]:+.5f}, {eff_g[1]:+.5f}, {eff_g[2]:+.5f}] (exact: [0.00000, 0.00000, -0.02452])"
+    )
     print("  [Learned 5-Surface Unit Normals (floor, +x, -x, +y, -y)]:")
     for name, vec in zip(("floor", "+x", "-x", "+y", "-y"), learned_normals, strict=True):
         print(f"    {name:5s}: [{vec[0]:+.3f}, {vec[1]:+.3f}, {vec[2]:+.3f}]")

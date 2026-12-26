@@ -3,7 +3,7 @@
 from .config import KLMConfig, PatchKLMConfig
 from .octree_starmap import Octree3DStarMap, StarMapEntry, StarMapNode
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "__version__",
@@ -15,14 +15,22 @@ __all__ = [
 ]
 
 try:
-    from .block import KLM3DBlock, householder_reflect, inelastic_householder_reflect
+    from .block import (
+        CausalSDPA,
+        KLM3DBlock,
+        KLMBlockCache,
+        householder_reflect,
+        inelastic_householder_reflect,
+    )
     from .losses import KLMPhysicsLoss, KLMTextLoss
     from .model import KLM3DPhysics, KLMLatentTrajectory, MinimalKLM3D
     from .patch import HierarchicalPatchKLM, ParallelPatchKLM, PatchKLMBackbone
-    from .starmap_model import KLMUnifiedStarMap
+    from .starmap_model import DualOctreeStarMap, KLMUnifiedStarMap
 
     __all__.extend([
+        "CausalSDPA",
         "KLM3DBlock",
+        "KLMBlockCache",
         "householder_reflect",
         "inelastic_householder_reflect",
         "MinimalKLM3D",
@@ -33,6 +41,7 @@ try:
         "PatchKLMBackbone",
         "ParallelPatchKLM",
         "HierarchicalPatchKLM",
+        "DualOctreeStarMap",
         "KLMUnifiedStarMap",
     ])
 except ImportError:

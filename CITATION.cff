@@ -6,7 +6,7 @@ authors:
   - alias: "LiaoIIIIlll1"
 repository-code: "https://github.com/LiaoIIIIlll1/KLM"
 license: MIT
-version: "0.3.0"
+version: "0.4.0"
 date-released: "2026-12-26"
 keywords:
   - kinematic-language-model

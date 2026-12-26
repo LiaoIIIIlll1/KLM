@@ -1,6 +1,7 @@
 """Configuration dataclasses for KLM (Kinematic Language Model)."""
 
 from dataclasses import dataclass
+from typing import Optional
 
 
 @dataclass
@@ -17,6 +18,7 @@ class KLMConfig:
     dropout: float = 0.0
     detach_inertia_for_attn: bool = True  # Lock Boosting role separation
     use_vel_decay: bool = True            # Learnable per-dim kinematic damping
+    use_surprise_gate: bool = True        # Strictly causal current-step surprise gate
     max_pos: int = 256
     init_temperature: float = 0.5
 
@@ -41,7 +43,7 @@ class PatchKLMConfig:
 
     vocab_size: int = 512
     patch_size: int = 4
-    d_tok: int = 36
+    d_tok: int = 40
     d_sem: int = 36
     d_syn: int = 12
     n_heads: int = 4
@@ -52,10 +54,16 @@ class PatchKLMConfig:
     max_patches: int = 256
     detach_inertia_for_attn: bool = True
     use_vel_decay: bool = True
+    use_surprise_gate: bool = True
+    local_ffn_dim: Optional[int] = None
 
     @property
     def d_total(self) -> int:
         return self.d_sem + self.d_syn
+
+    @property
+    def resolved_local_ffn_dim(self) -> int:
+        return self.local_ffn_dim if self.local_ffn_dim is not None else self.d_tok * 3
 
     def validate(self) -> None:
         if self.patch_size < 2:
