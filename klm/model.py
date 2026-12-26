@@ -137,13 +137,13 @@ class MinimalKLM3D(nn.Module):
 
 
 class KLM3DPhysics(nn.Module):
-    """Pure 3D physical dynamics engine with direct 3D-space Householder reflection & symplectic update.
+    """Pure 3D physical dynamics engine with nonlinear penetration detection & 3D Householder reflection.
 
-    Key upgrades:
+    Architecture:
       - Full 5-surface boundary clearances (floor z + X/Y walls) plus explicit 3D velocity.
-      - Coarse inertia predicts smooth 3D acceleration (e.g. gravity).
-      - Error-Correction KLM3DBlock inspects the coarse landing clearances and directly
-        reflects the physical 3D velocity vector via Householder reflection + restitution.
+      - Smooth 3D inertia branch learns continuous acceleration (e.g. gravity).
+      - Nonlinear 2-layer collision MLP inspects explicit penetration depths ReLU(-clearances)
+        to fire sparse 3D Householder reflection + learnable restitution right on impact frames.
     """
 
     def __init__(
@@ -174,21 +174,28 @@ class KLM3DPhysics(nn.Module):
         # Smooth 3D inertia acceleration head (learns continuous forces like gravity)
         self.coarse_acc_head = nn.Linear(d_hidden, 3)
 
-        # Collision-aware 3D physical reflection heads (inspect latent state + coarse landing clearances)
-        # Input: cur_v (d_hidden) + coarse_clearances (5) + v_coarse_3d (3)
-        phys_in = d_hidden + 8
-        self.phys_gate_head = nn.Linear(phys_in, 1)
-        self.phys_normal_head = nn.Linear(phys_in, 3)
-        self.phys_restitution_head = nn.Linear(phys_in, 1)
-        self.phys_delta_head = nn.Linear(phys_in, 3)
+        # Nonlinear 2-layer collision & reflection MLP:
+        # Input: cur_v (d_hidden) + coarse_clearances (5) + penetrations ReLU(-c) (5) + v_coarse_3d (3)
+        phys_in = d_hidden + 13
+        phys_mid = 24
+        self.phys_mlp = nn.Sequential(
+            nn.Linear(phys_in, phys_mid),
+            nn.SiLU(),
+            nn.Linear(phys_mid, phys_mid),
+            nn.SiLU(),
+        )
+        self.phys_gate_head = nn.Linear(phys_mid, 1)
+        self.phys_normal_head = nn.Linear(phys_mid, 3)
+        self.phys_restitution_head = nn.Linear(phys_mid, 1)
+        self.phys_delta_head = nn.Linear(phys_mid, 3)
         self.alpha_phys = nn.Parameter(torch.zeros(1))
 
-        # Sparse collision prior + elastic restitution prior (~0.88)
-        nn.init.constant_(self.phys_gate_head.bias, -2.0)
-        nn.init.constant_(self.phys_restitution_head.bias, 2.0)
+        # Sparse collision prior + elastic restitution prior (~0.90)
+        nn.init.constant_(self.phys_gate_head.bias, -2.5)
+        nn.init.constant_(self.phys_restitution_head.bias, 2.2)
 
     def _boundary_clearances(self, pos: torch.Tensor) -> torch.Tensor:
-        """Compute clearances to all 5 boundaries: (floor_z, +x, -x, +y, -y)."""
+        """Compute signed clearances to all 5 boundaries: (floor_z, +x, -x, +y, -y)."""
         z_floor = self.floor_z if self.floor_z is not None else 0.0
         d_floor = pos[..., 2:3] - z_floor
         if self.box_xy is not None:
@@ -253,14 +260,16 @@ class KLM3DPhysics(nn.Module):
         v_coarse_3d = obs_vel + a_coarse_3d
         pos_coarse = pos_in + v_coarse_3d
 
-        # Step 2: Physical-space 3D Householder reflection based on coarse landing clearances
+        # Step 2: Nonlinear 5-surface penetration detection + direct 3D Householder reflection
         coarse_clearances = self._boundary_clearances(pos_coarse.detach())
-        phys_ctx = torch.cat([cur_v, coarse_clearances, v_coarse_3d.detach()], dim=-1)
+        penetrations = F.relu(-coarse_clearances)  # 0 in free-fall, >0 on impact surface
+        phys_ctx = torch.cat([cur_v, coarse_clearances, penetrations, v_coarse_3d.detach()], dim=-1)
+        phys_h = self.phys_mlp(phys_ctx)
 
-        g_phys = torch.sigmoid(self.phys_gate_head(phys_ctx))           # [B, T, 1]
-        n_phys = self.phys_normal_head(phys_ctx)                        # [B, T, 3]
-        r_phys = torch.sigmoid(self.phys_restitution_head(phys_ctx))    # [B, T, 1]
-        delta_phys = self.phys_delta_head(phys_ctx)                     # [B, T, 3]
+        g_phys = torch.sigmoid(self.phys_gate_head(phys_h))           # [B, T, 1]
+        n_phys = self.phys_normal_head(phys_h)                        # [B, T, 3]
+        r_phys = torch.sigmoid(self.phys_restitution_head(phys_h))    # [B, T, 1]
+        delta_phys = self.phys_delta_head(phys_h)                     # [B, T, 3]
 
         v_ref_3d = r_phys * householder_reflect(v_coarse_3d, n_phys)
         v_final_3d = (1.0 - g_phys) * v_coarse_3d + g_phys * v_ref_3d + self.alpha_phys * delta_phys
