@@ -1,5 +1,9 @@
 # KLM Stage 2 实验结果报告：单 Token 诊断、连续流形全维度反超与 Multi-Token Patch 突破
 
+<p align="right">
+  <a href="en/Stage2_Text_and_Latent_Results.md">English</a> | <strong>简体中文</strong>
+</p>
+
 **实验目标**：在真实、非重复的 TinyShakespeare 语料与严格时间切分的未见验证集上，系统检验 KLM 在三个递进抽象层级上的泛化精度、门控动力学与计算扩展性：
 
 - **Stage 2A（离散单 Token）**：`MinimalKLM3D` v3 vs `TinyTransformer`（~80k 参数）

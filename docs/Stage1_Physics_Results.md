@@ -1,5 +1,9 @@
 # KLM Stage 1 实验结果报告：3D 物理空间动力学验证（v1 – v4.1）
 
+<p align="right">
+  <a href="en/Stage1_Physics_Results.md">English</a> | <strong>简体中文</strong>
+</p>
+
 **实验目标**：在零文本干扰的 3D 有界重力碰撞空间（地面 $z \ge 0$、四周墙壁 $x, y \in [-2, 2]$、恢复系数 $r = 0.92$）中，验证 KLM 核心动力学组件——**子步辛积分 + 广义 Householder 反射冲量**——在 1,000 步长程自回归推演中的精度、能量稳定性与反射门控选择性。
 
 ## 1. 实验环境与基准配置
