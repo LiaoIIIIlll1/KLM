@@ -73,17 +73,13 @@ class KLMTextLoss(nn.Module):
 
 
 class KLMPhysicsLoss(nn.Module):
-    """Dual-stage 3D trajectory loss with bounce upweighting & free-fall gate sparsity.
-
-    - Upweights high-acceleration bounce frames so the Householder reflection fires sharply.
-    - Penalizes residual gate activation during smooth free-fall so mid-air velocity has zero damping.
-    """
+    """Dual-stage 3D trajectory loss with bounce upweighting & gentle free-fall gate sparsity."""
 
     def __init__(
         self,
         w_inertia: float = 0.25,
-        bounce_boost: float = 1.5,
-        w_gate_sparse: float = 0.015,
+        bounce_boost: float = 2.0,
+        w_gate_sparse: float = 0.001,
     ) -> None:
         super().__init__()
         self.w_inertia = w_inertia
@@ -113,7 +109,7 @@ class KLMPhysicsLoss(nn.Module):
             is_smooth = torch.ones_like(pred[..., :1])
             loss_final = sq_err.mean()
 
-        # Push free-fall reflection gate cleanly to 0 while leaving bounce frames unrestricted
+        # Gentle sparsity on smooth free-fall frames without crushing bounce-frame reflection
         gate = outputs.get("reflection_gate")
         if gate is not None and self.w_gate_sparse > 0.0:
             loss_gate = (gate[:, 1:, :] * is_smooth).mean()
