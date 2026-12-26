@@ -220,7 +220,7 @@ def run_experiment(args: argparse.Namespace) -> None:
         vocab_size=vocab_size,
         d_sem=64,
         d_syn=16,
-        rank=32,
+        rank=40,
         n_heads=4,
         n_loops=3,
         dropout=0.05,
@@ -259,7 +259,7 @@ def run_experiment(args: argparse.Namespace) -> None:
     tf_params = sum(p.numel() for p in tf.parameters())
 
     print(
-        f"[Stage 2 v2: Real Text Benchmark] Source={source_name} | "
+        f"[Stage 2 v2.1: Real Text + Scale-Invariant Loss] Source={source_name} | "
         f"Tokens={len(tokens):,} | Vocab={vocab_size} (unk={unk_rate * 100:.1f}%) | Device={device}"
     )
     print(f"  MinimalKLM3D    params: {klm_params:,}")
@@ -270,7 +270,7 @@ def run_experiment(args: argparse.Namespace) -> None:
     sched_klm = torch.optim.lr_scheduler.CosineAnnealingLR(opt_klm, T_max=args.steps, eta_min=args.lr * 0.1)
     sched_tf = torch.optim.lr_scheduler.CosineAnnealingLR(opt_tf, T_max=args.steps, eta_min=args.lr * 0.1)
 
-    klm_loss_fn = KLMTextLoss(w_inertia=0.20, w_ortho=0.05, w_smooth=0.005)
+    klm_loss_fn = KLMTextLoss(w_inertia=0.10, w_ortho=0.05, w_smooth=0.005)
 
     # Build a mask of non-turn token IDs so gate sparsity gently suppresses smooth-flow firing
     turn_id_set = {idx for tok, idx in stoi.items() if tok in TURN_TOKENS}
@@ -421,7 +421,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--batch-size", type=int, default=24)
     p.add_argument("--steps", type=int, default=250)
     p.add_argument("--lr", type=float, default=3e-3)
-    p.add_argument("--w-gate-sparse", type=float, default=0.04)
+    p.add_argument("--w-gate-sparse", type=float, default=0.002)
     p.add_argument("--plot-path", type=str, default="stage2_text_analysis.png")
     p.add_argument("--seed", type=int, default=42)
     return p.parse_args()
