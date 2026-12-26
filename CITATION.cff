@@ -1,0 +1,17 @@
+cff-version: 1.2.0
+title: "KLM: Kinematic Language Model"
+message: "If you use KLM in your research or experiments, please cite this repository."
+type: software
+authors:
+  - alias: "LiaoIIIIlll1"
+repository-code: "https://github.com/LiaoIIIIlll1/KLM"
+license: MIT
+version: "0.3.0"
+date-released: "2026-12-26"
+keywords:
+  - kinematic-language-model
+  - symplectic-integration
+  - householder-reflection
+  - multi-token-prediction
+  - octree-starmap
+  - pytorch

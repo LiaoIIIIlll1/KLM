@@ -40,10 +40,10 @@ FALLBACK_CORPUS = (
 
 def load_text(data_path: str, cache_path: str, offline: bool) -> Tuple[str, str]:
     if data_path:
-        with open(data_path, "r", encoding="utf-8") as f:
+        with open(data_path, encoding="utf-8") as f:
             return f.read(), f"local:{data_path}"
     if os.path.exists(cache_path) and os.path.getsize(cache_path) > 10_000:
-        with open(cache_path, "r", encoding="utf-8") as f:
+        with open(cache_path, encoding="utf-8") as f:
             return f.read(), f"cached:{cache_path}"
     if not offline:
         try:
@@ -423,7 +423,7 @@ def run_experiment(args: argparse.Namespace) -> None:
     print("\n[Stage 2C Summary: Per-Slot Horizon CE & Long-Context Throughput Scaling]")
     print("  Mode 1 ParallelPatchKLM slots (t+1..t+4): " + " | ".join(f"{v:.3f}" for v in m1_klm_slots_final))
     print("  Mode 1 ParallelPatchTF  slots (t+1..t+4): " + " | ".join(f"{v:.3f}" for v in m1_tf_slots_final))
-    for T, tp, th, tt in zip(seq_lens, tps_par_klm, tps_hier_klm, tps_st_tf):
+    for T, tp, th, tt in zip(seq_lens, tps_par_klm, tps_hier_klm, tps_st_tf, strict=True):
         print(
             f"  Throughput @ T={T:3d} -> ParallelKLM: {tp:9,.0f} tok/s | "
             f"HierKLM: {th:9,.0f} tok/s ({th / tt:.2f}x vs 1T-TF) | 1T-TF: {tt:9,.0f} tok/s"

@@ -5,7 +5,6 @@ from typing import Dict, List, Tuple
 import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from .model import KLMLatentTrajectory
 from .octree_starmap import Octree3DStarMap, StarMapEntry
@@ -70,7 +69,7 @@ class KLMUnifiedStarMap(nn.Module):
         """Project semantic vectors to 3D and index them into an external Octree3DStarMap."""
         self.eval()
         coords_3d = self.encode_3d(latents).cpu().numpy()
-        for coord, key, payload in zip(coords_3d, keys, payloads):
+        for coord, key, payload in zip(coords_3d, keys, payloads, strict=True):
             starmap.insert(tuple(coord.tolist()), key, payload)
         return coords_3d
 

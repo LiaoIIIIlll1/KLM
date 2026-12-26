@@ -136,7 +136,7 @@ class TestKLMPyTorch(unittest.TestCase):
         seq2[:, 12:] = (seq2[:, 12:] + 1) % 32
 
         in1, tgt1 = seq1[:, :-4].reshape(2, 4, 4), seq1[:, 4:].reshape(2, 4, 4)
-        in2, tgt2 = seq2[:, :-4].reshape(2, 4, 4), seq2[:, 4:].reshape(2, 4, 4)
+        in2 = seq2[:, :-4].reshape(2, 4, 4)
 
         with torch.no_grad():
             p1 = par(in1)["logits"]
