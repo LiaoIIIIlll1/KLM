@@ -6,7 +6,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .block import KLM3DBlock
+from .block import KLM3DBlock, householder_reflect
 from .config import KLMConfig
 
 
@@ -81,9 +81,7 @@ class MinimalKLM3D(nn.Module):
         else:
             p_sem_in = p_sem
 
-        # Out-of-place parallel initial velocity via first-order finite difference
         v_sem = causal_diff(p_sem_in)
-
         causal_mask = make_causal_mask(T, input_ids.device)
         prev_err = torch.zeros_like(p_sem_in)
 
@@ -96,7 +94,6 @@ class MinimalKLM3D(nn.Module):
                 cur_p, cur_v, cur_syn, prev_err, causal_mask
             )
             last_gate = aux["reflection_gate"]
-            # Strictly causal historical error (out-of-place for autograd safety)
             if T > 1:
                 prev_err = F.pad(p_sem[:, 1:, :] - p_hat_last[:, :-1, :].detach(), (0, 0, 1, 0))
             else:
@@ -135,16 +132,18 @@ class MinimalKLM3D(nn.Module):
             else:
                 probs = F.softmax(next_logits / max(temperature, 1e-5), dim=-1)
                 next_id = torch.multinomial(probs, num_samples=1)
-            # Appending the snapped discrete token ID re-anchors the next step onto the exact manifold
             ids = torch.cat([ids, next_id], dim=1)
         return ids
 
 
 class KLM3DPhysics(nn.Module):
-    """Pure 3D physical dynamics engine using KLM3DBlock + symplectic boundary projection.
+    """Pure 3D physical dynamics engine with direct 3D-space Householder reflection & symplectic update.
 
-    Designed for Stage 1 MVP: 3D free-fall, gravity, floor/wall elastic collisions,
-    and long-horizon autoregressive rollouts with minimal parameters.
+    Key upgrades:
+      - Full 5-surface boundary clearances (floor z + X/Y walls) plus explicit 3D velocity.
+      - Coarse inertia predicts smooth 3D acceleration (e.g. gravity).
+      - Error-Correction KLM3DBlock inspects the coarse landing clearances and directly
+        reflects the physical 3D velocity vector via Householder reflection + restitution.
     """
 
     def __init__(
@@ -162,8 +161,8 @@ class KLM3DPhysics(nn.Module):
         self.floor_z = floor_z
         self.box_xy = box_xy
 
-        # Input features per step: (x, y, z) + (dist_floor, dist_x_pos, dist_x_neg) -> 6 dims
-        self.in_proj = nn.Linear(6, d_hidden)
+        # 11 features per step: pos(3) + vel(3) + 5 clearances (floor, +x, -x, +y, -y)
+        self.in_proj = nn.Linear(11, d_hidden)
         self.shared_block = KLM3DBlock(
             d_sem=d_hidden,
             d_syn=0,
@@ -171,21 +170,41 @@ class KLM3DPhysics(nn.Module):
             kernel_size=kernel_size,
             detach_inertia_for_attn=True,
         )
-        # Decode latent velocity directly to 3D displacement (dx, dy, dz) for symplectic update
-        self.vel_out = nn.Linear(d_hidden, 3)
-        self.coarse_vel_out = nn.Linear(d_hidden, 3)
 
-    def _build_features(self, pos: torch.Tensor) -> torch.Tensor:
-        """Augment 3D position [B, T, 3] with relative boundary distances."""
+        # Smooth 3D inertia acceleration head (learns continuous forces like gravity)
+        self.coarse_acc_head = nn.Linear(d_hidden, 3)
+
+        # Collision-aware 3D physical reflection heads (inspect latent state + coarse landing clearances)
+        # Input: cur_v (d_hidden) + coarse_clearances (5) + v_coarse_3d (3)
+        phys_in = d_hidden + 8
+        self.phys_gate_head = nn.Linear(phys_in, 1)
+        self.phys_normal_head = nn.Linear(phys_in, 3)
+        self.phys_restitution_head = nn.Linear(phys_in, 1)
+        self.phys_delta_head = nn.Linear(phys_in, 3)
+        self.alpha_phys = nn.Parameter(torch.zeros(1))
+
+        # Sparse collision prior + elastic restitution prior (~0.88)
+        nn.init.constant_(self.phys_gate_head.bias, -2.0)
+        nn.init.constant_(self.phys_restitution_head.bias, 2.0)
+
+    def _boundary_clearances(self, pos: torch.Tensor) -> torch.Tensor:
+        """Compute clearances to all 5 boundaries: (floor_z, +x, -x, +y, -y)."""
         z_floor = self.floor_z if self.floor_z is not None else 0.0
         d_floor = pos[..., 2:3] - z_floor
         if self.box_xy is not None:
             d_xpos = self.box_xy - pos[..., 0:1]
             d_xneg = pos[..., 0:1] + self.box_xy
+            d_ypos = self.box_xy - pos[..., 1:2]
+            d_yneg = pos[..., 1:2] + self.box_xy
         else:
-            d_xpos = torch.zeros_like(d_floor)
-            d_xneg = torch.zeros_like(d_floor)
-        return torch.cat([pos, d_floor, d_xpos, d_xneg], dim=-1)
+            zeros = torch.zeros_like(d_floor)
+            d_xpos, d_xneg, d_ypos, d_yneg = zeros, zeros, zeros, zeros
+        return torch.cat([d_floor, d_xpos, d_xneg, d_ypos, d_yneg], dim=-1)
+
+    def _build_features(self, pos: torch.Tensor, vel: torch.Tensor) -> torch.Tensor:
+        """Build 11-dim physical state feature: (pos, vel, 5 boundary clearances)."""
+        clearances = self._boundary_clearances(pos)
+        return torch.cat([pos, vel, clearances], dim=-1)
 
     def _project_bounds(self, pos: torch.Tensor) -> torch.Tensor:
         """Hard symplectic boundary projection (100% out-of-place for PyTorch autograd)."""
@@ -205,8 +224,9 @@ class KLM3DPhysics(nn.Module):
         """Predict next-step 3D positions for every step in pos_seq [B, T, 3]."""
         B, T, _ = pos_seq.shape
         pos_in = pos_seq + torch.randn_like(pos_seq) * noise_std if (self.training and noise_std > 0.0) else pos_seq
+        obs_vel = causal_diff(pos_in)
 
-        feats = self._build_features(pos_in)
+        feats = self._build_features(pos_in, obs_vel)
         p_lat = self.in_proj(feats)
         v_lat = causal_diff(p_lat)
 
@@ -217,33 +237,42 @@ class KLM3DPhysics(nn.Module):
         cur_p, cur_v = p_lat, v_lat
         p_hat_last = p_lat
         last_v_hat = v_lat
-        last_gate = None
 
         for _ in range(self.n_loops):
             cur_p, cur_v, _, p_hat_last, aux = self.shared_block(
                 cur_p, cur_v, empty_syn, prev_err, causal_mask
             )
             last_v_hat = aux["v_hat"]
-            last_gate = aux["reflection_gate"]
             if T > 1:
                 prev_err = F.pad(p_lat[:, 1:, :] - p_hat_last[:, :-1, :].detach(), (0, 0, 1, 0))
             else:
                 prev_err = torch.zeros_like(p_lat)
 
-        # Symplectic coordinate update in physical 3D space (100% out-of-place)
-        obs_vel = causal_diff(pos_in)
-
-        v_coarse_3d = obs_vel + self.coarse_vel_out(last_v_hat)
+        # Step 1: Smooth 3D inertia prediction (gravity / continuous acceleration)
+        a_coarse_3d = self.coarse_acc_head(last_v_hat)
+        v_coarse_3d = obs_vel + a_coarse_3d
         pos_coarse = pos_in + v_coarse_3d
 
-        v_final_3d = obs_vel + self.vel_out(cur_v)
+        # Step 2: Physical-space 3D Householder reflection based on coarse landing clearances
+        coarse_clearances = self._boundary_clearances(pos_coarse.detach())
+        phys_ctx = torch.cat([cur_v, coarse_clearances, v_coarse_3d.detach()], dim=-1)
+
+        g_phys = torch.sigmoid(self.phys_gate_head(phys_ctx))           # [B, T, 1]
+        n_phys = self.phys_normal_head(phys_ctx)                        # [B, T, 3]
+        r_phys = torch.sigmoid(self.phys_restitution_head(phys_ctx))    # [B, T, 1]
+        delta_phys = self.phys_delta_head(phys_ctx)                     # [B, T, 3]
+
+        v_ref_3d = r_phys * householder_reflect(v_coarse_3d, n_phys)
+        v_final_3d = (1.0 - g_phys) * v_coarse_3d + g_phys * v_ref_3d + self.alpha_phys * delta_phys
+
+        # Step 3: Symplectic position update + hard boundary projection
         pos_pred = self._project_bounds(pos_in + v_final_3d)
 
         return {
             "pos_pred": pos_pred,
             "pos_coarse": pos_coarse,
             "vel_pred": v_final_3d,
-            "reflection_gate": last_gate,
+            "reflection_gate": g_phys,
         }
 
     @torch.no_grad()
