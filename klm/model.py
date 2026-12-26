@@ -17,6 +17,13 @@ def make_causal_mask(seq_len: int, device: torch.device) -> torch.Tensor:
     )
 
 
+def causal_diff(x: torch.Tensor) -> torch.Tensor:
+    """Compute out-of-place first-order causal finite difference along dim=1."""
+    if x.size(1) <= 1:
+        return torch.zeros_like(x)
+    return F.pad(x[:, 1:, :] - x[:, :-1, :], (0, 0, 1, 0))
+
+
 class MinimalKLM3D(nn.Module):
     """Kinematic Language Model with 3D orthogonal decoupling, looped refinement, and manifold snapping."""
 
@@ -74,9 +81,8 @@ class MinimalKLM3D(nn.Module):
         else:
             p_sem_in = p_sem
 
-        # Parallel initial velocity via first-order finite difference
-        v_sem = torch.zeros_like(p_sem_in)
-        v_sem[:, 1:] = p_sem_in[:, 1:] - p_sem_in[:, :-1]
+        # Out-of-place parallel initial velocity via first-order finite difference
+        v_sem = causal_diff(p_sem_in)
 
         causal_mask = make_causal_mask(T, input_ids.device)
         prev_err = torch.zeros_like(p_sem_in)
@@ -90,9 +96,11 @@ class MinimalKLM3D(nn.Module):
                 cur_p, cur_v, cur_syn, prev_err, causal_mask
             )
             last_gate = aux["reflection_gate"]
-            # Strictly causal historical error: at step t, compare observed p_t with prediction from t-1
-            prev_err = torch.zeros_like(p_sem_in)
-            prev_err[:, 1:] = p_sem[:, 1:] - p_hat_last[:, :-1].detach()
+            # Strictly causal historical error (out-of-place for autograd safety)
+            if T > 1:
+                prev_err = F.pad(p_sem[:, 1:, :] - p_hat_last[:, :-1, :].detach(), (0, 0, 1, 0))
+            else:
+                prev_err = torch.zeros_like(p_sem_in)
 
         _, _, coord_table = self.get_coord_table()
         pred_full = torch.cat([cur_p, cur_syn], dim=-1)
@@ -154,7 +162,6 @@ class KLM3DPhysics(nn.Module):
         self.floor_z = floor_z
         self.box_xy = box_xy
 
-        # Encode raw 3D coordinates + relative boundary clearances into latent 3D-compatible space
         # Input features per step: (x, y, z) + (dist_floor, dist_x_pos, dist_x_neg) -> 6 dims
         self.in_proj = nn.Linear(6, d_hidden)
         self.shared_block = KLM3DBlock(
@@ -164,7 +171,7 @@ class KLM3DPhysics(nn.Module):
             kernel_size=kernel_size,
             detach_inertia_for_attn=True,
         )
-        # Decode latent velocity directly to 3D displacement (dx, dy, dz) for symplectic position update
+        # Decode latent velocity directly to 3D displacement (dx, dy, dz) for symplectic update
         self.vel_out = nn.Linear(d_hidden, 3)
         self.coarse_vel_out = nn.Linear(d_hidden, 3)
 
@@ -181,14 +188,14 @@ class KLM3DPhysics(nn.Module):
         return torch.cat([pos, d_floor, d_xpos, d_xneg], dim=-1)
 
     def _project_bounds(self, pos: torch.Tensor) -> torch.Tensor:
-        """Hard symplectic boundary projection to eliminate penetration."""
-        out = pos.clone()
-        if self.floor_z is not None:
-            out[..., 2] = out[..., 2].clamp_min(self.floor_z)
+        """Hard symplectic boundary projection (100% out-of-place for PyTorch autograd)."""
+        x, y, z = pos[..., 0], pos[..., 1], pos[..., 2]
         if self.box_xy is not None:
-            out[..., 0] = out[..., 0].clamp(-self.box_xy, self.box_xy)
-            out[..., 1] = out[..., 1].clamp(-self.box_xy, self.box_xy)
-        return out
+            x = x.clamp(-self.box_xy, self.box_xy)
+            y = y.clamp(-self.box_xy, self.box_xy)
+        if self.floor_z is not None:
+            z = z.clamp_min(self.floor_z)
+        return torch.stack([x, y, z], dim=-1)
 
     def forward(
         self,
@@ -201,9 +208,7 @@ class KLM3DPhysics(nn.Module):
 
         feats = self._build_features(pos_in)
         p_lat = self.in_proj(feats)
-
-        v_lat = torch.zeros_like(p_lat)
-        v_lat[:, 1:] = p_lat[:, 1:] - p_lat[:, :-1]
+        v_lat = causal_diff(p_lat)
 
         causal_mask = make_causal_mask(T, pos_seq.device)
         empty_syn = torch.empty(B, T, 0, device=pos_seq.device, dtype=pos_seq.dtype)
@@ -220,13 +225,13 @@ class KLM3DPhysics(nn.Module):
             )
             last_v_hat = aux["v_hat"]
             last_gate = aux["reflection_gate"]
-            prev_err = torch.zeros_like(p_lat)
-            prev_err[:, 1:] = p_lat[:, 1:] - p_hat_last[:, :-1].detach()
+            if T > 1:
+                prev_err = F.pad(p_lat[:, 1:, :] - p_hat_last[:, :-1, :].detach(), (0, 0, 1, 0))
+            else:
+                prev_err = torch.zeros_like(p_lat)
 
-        # Symplectic coordinate update in physical 3D space
-        # Combine observed finite-difference velocity with learned residual acceleration
-        obs_vel = torch.zeros_like(pos_in)
-        obs_vel[:, 1:] = pos_in[:, 1:] - pos_in[:, :-1]
+        # Symplectic coordinate update in physical 3D space (100% out-of-place)
+        obs_vel = causal_diff(pos_in)
 
         v_coarse_3d = obs_vel + self.coarse_vel_out(last_v_hat)
         pos_coarse = pos_in + v_coarse_3d
