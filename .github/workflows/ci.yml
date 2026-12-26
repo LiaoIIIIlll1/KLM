@@ -114,6 +114,21 @@ jobs:
           path: stage2b_latent_trajectory.png
           if-no-files-found: ignore
 
+      - name: Stage 2C — Multi-Token Patch KLM (K=4: Parallel MTP & Hierarchical AR)
+        run: |
+          set -o pipefail
+          python experiments/stage2c_multitoken_klm.py \
+            --steps 250 \
+            --plot-path stage2c_multitoken_klm.png | tee stage2c.log
+
+      - name: Upload Stage 2C multi-token plot artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage2c-multitoken-klm-plot
+          path: stage2c_multitoken_klm.png
+          if-no-files-found: ignore
+
       - name: Stage 3 — 3D Octree Semantic Star-Map Demo
         run: |
           set -o pipefail
@@ -143,6 +158,11 @@ jobs:
             echo "### Stage 2B: Continuous Semantic Manifold Trajectory"
             echo '```text'
             cat stage2b.log || true
+            echo '```'
+            echo ""
+            echo "### Stage 2C: Multi-Token Patch KLM (K=4)"
+            echo '```text'
+            cat stage2c.log || true
             echo '```'
             echo ""
             echo "### Stage 3: 3D Octree Star-Map"
