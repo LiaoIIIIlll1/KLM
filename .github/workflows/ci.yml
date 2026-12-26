@@ -18,7 +18,12 @@ on:
       stage1_epochs:
         description: "Stage 1 (3D Physics) training epochs"
         required: false
-        default: "60"
+        default: "100"
+        type: string
+      stage1_rollout_steps:
+        description: "Stage 1 autoregressive rollout steps"
+        required: false
+        default: "1000"
         type: string
       stage2_steps:
         description: "Stage 2 (Tiny Text) training steps"
@@ -45,10 +50,10 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           if [ "${{ runner.os }}" = "Linux" ]; then
-            pip install numpy
+            pip install numpy matplotlib
             pip install torch --index-url https://download.pytorch.org/whl/cpu
           else
-            pip install -r requirements.txt
+            pip install -r requirements.txt matplotlib
           fi
 
       - name: Syntax check
@@ -57,20 +62,36 @@ jobs:
 
       - name: Run unit tests (causality, Householder, Octree, gradients)
         run: |
+          set -o pipefail
           python -m unittest discover -s tests -v | tee unittest.log
 
-      - name: Stage 1 — 3D Physics Benchmark (KLM3DPhysics vs BaselineMLP)
+      - name: Stage 1 — 3D Physics 1000-Step Benchmark (KLM3DPhysics vs BaselineMLP)
         run: |
-          EPOCHS="${{ inputs.stage1_epochs || '60' }}"
-          python experiments/stage1_physics_3d.py --epochs "$EPOCHS" --rollout-steps 120 | tee stage1.log
+          set -o pipefail
+          EPOCHS="${{ inputs.stage1_epochs || '100' }}"
+          ROLLOUT="${{ inputs.stage1_rollout_steps || '1000' }}"
+          python experiments/stage1_physics_3d.py \
+            --epochs "$EPOCHS" \
+            --rollout-steps "$ROLLOUT" \
+            --plot-path stage1_3d_rollout.png | tee stage1.log
+
+      - name: Upload 3D trajectory plot artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage1-3d-rollout-plot
+          path: stage1_3d_rollout.png
+          if-no-files-found: ignore
 
       - name: Stage 2 — Tiny Text Benchmark (MinimalKLM3D vs TinyTransformer)
         run: |
+          set -o pipefail
           STEPS="${{ inputs.stage2_steps || '150' }}"
           python experiments/stage2_text_tiny.py --steps "$STEPS" | tee stage2.log
 
       - name: Stage 3 — 3D Octree Semantic Star-Map Demo
         run: |
+          set -o pipefail
           python experiments/stage3_unified_starmap.py | tee stage3.log
 
       - name: Publish benchmark summary
@@ -84,7 +105,7 @@ jobs:
             tail -n 20 unittest.log || true
             echo '```'
             echo ""
-            echo "### Stage 1: 3D Physics"
+            echo "### Stage 1: 3D Physics (1000-Step Rollout)"
             echo '```text'
             cat stage1.log || true
             echo '```'
