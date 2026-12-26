@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "klm"
-version = "0.3.0"
+version = "0.4.0"
 description = "KLM (Kinematic Language Model): Unified 3D continuous dynamics, symplectic integration, Householder reflection, Multi-Token patching, and Octree 3D Star-Map."
 readme = "README.md"
 license = { file = "LICENSE" }

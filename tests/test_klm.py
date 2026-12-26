@@ -1,7 +1,8 @@
-"""Comprehensive unit tests for KLM v3 (Octree3DStarMap, 3D physics, strict causality, PatchKLM, StarMap)."""
+"""Comprehensive unit tests for KLM v0.4.0 (Octree, persistence, causality, KV-cache equivalence, physics, StarMap)."""
 
 import os
 import sys
+import tempfile
 import unittest
 
 import numpy as np
@@ -23,22 +24,22 @@ class TestOctreeStarMap(unittest.TestCase):
     def test_exact_knn_matches_bruteforce(self) -> None:
         rng = np.random.default_rng(123)
         starmap = Octree3DStarMap(center=(0.0, 0.0, 0.0), half_size=10.0, capacity=4)
-        pts = rng.uniform(-9.0, 9.0, size=(200, 3))
+        pts = rng.uniform(-9.0, 9.0, size=(250, 3))
         for i, p in enumerate(pts):
-            ok = starmap.insert(tuple(p.tolist()), f"node_{i}", i)
+            ok = starmap.insert((float(p[0]), float(p[1]), float(p[2])), f"node_{i}", i)
             self.assertTrue(ok)
-        self.assertEqual(len(starmap), 200)
+        self.assertEqual(len(starmap), 250)
 
-        for _ in range(20):
+        for _ in range(25):
             q = rng.uniform(-9.0, 9.0, size=(3,))
-            res, stats = starmap.query_nearest_with_stats(tuple(q.tolist()), k=5)
+            res, stats = starmap.query_nearest_with_stats((float(q[0]), float(q[1]), float(q[2])), k=5)
             got_ids = [entry.payload for _, entry in res]
             dists = np.linalg.norm(pts - q, axis=-1)
             expected_ids = np.argsort(dists)[:5].tolist()
             self.assertEqual(got_ids, expected_ids)
-            self.assertLessEqual(stats["dist_evals"], 200)
+            self.assertLessEqual(stats["dist_evals"], 250)
 
-    def test_radius_query_and_hotswap(self) -> None:
+    def test_radius_hotswap_remove_and_persistence(self) -> None:
         starmap = Octree3DStarMap(half_size=5.0, capacity=2)
         starmap.insert((0.0, 0.0, 0.0), "origin", "O")
         starmap.insert((0.5, 0.0, 0.0), "near", "N")
@@ -48,8 +49,19 @@ class TestOctreeStarMap(unittest.TestCase):
 
         self.assertTrue(starmap.update_payload("near", "N_updated"))
         self.assertFalse(starmap.update_payload("missing", "X"))
-        top = starmap.query_nearest((0.49, 0.0, 0.0), k=1)[0][1]
+
+        with tempfile.NamedTemporaryFile(suffix=".json") as tmpf:
+            starmap.save(tmpf.name)
+            reloaded = Octree3DStarMap.load(tmpf.name)
+        self.assertEqual(len(reloaded), 3)
+        top = reloaded.query_nearest((0.49, 0.0, 0.0), k=1)[0][1]
         self.assertEqual(top.payload, "N_updated")
+
+        self.assertTrue(reloaded.remove("near"))
+        self.assertFalse(reloaded.remove("near"))
+        self.assertEqual(len(reloaded), 2)
+        top2 = reloaded.query_nearest((0.49, 0.0, 0.0), k=1)[0][1]
+        self.assertEqual(top2.key, "origin")
 
 
 class TestPhysicsSimulator(unittest.TestCase):
@@ -72,11 +84,9 @@ class TestKLMPyTorch(unittest.TestCase):
         v_ref = householder_reflect(v, n)
         self.assertTrue(torch.allclose(v.norm(dim=-1), v_ref.norm(dim=-1), atol=1e-5))
 
-        # Restitution = 1.0 must match exact Householder reflection identically
         v_el = inelastic_householder_reflect(v, n, torch.ones(4, 10, 1))
         self.assertTrue(torch.allclose(v_ref, v_el, atol=1e-5))
 
-        # Tangential component must be preserved exactly for r < 1
         r = torch.full((4, 10, 1), 0.85)
         v_inel = inelastic_householder_reflect(v, n, r)
         n_u = torch.nn.functional.normalize(n, dim=-1, eps=1e-6)
@@ -85,7 +95,7 @@ class TestKLMPyTorch(unittest.TestCase):
         self.assertTrue(torch.allclose(v_tan, v_inel_tan, atol=1e-5))
 
     def test_minimal_klm3d_strict_causality(self) -> None:
-        """Verify modifying future tokens produces 0.0 change in past outputs."""
+        """Verify modifying future tokens produces 0.0 change in past outputs (including surprise gate)."""
         from klm.config import KLMConfig
         from klm.model import MinimalKLM3D
 
@@ -105,7 +115,7 @@ class TestKLMPyTorch(unittest.TestCase):
         self.assertLess(max_diff, 1e-5)
 
     def test_latent_trajectory_strict_causality(self) -> None:
-        """Verify KLMLatentTrajectory has zero future leakage across multi-loop substeps."""
+        """Verify KLMLatentTrajectory has zero future leakage across multi-loop substeps & surprise gate."""
         from klm.model import KLMLatentTrajectory
 
         torch.manual_seed(1)
@@ -126,13 +136,14 @@ class TestKLMPyTorch(unittest.TestCase):
         from klm.patch import HierarchicalPatchKLM, ParallelPatchKLM
 
         torch.manual_seed(2)
-        cfg = PatchKLMConfig(vocab_size=32, patch_size=4, d_tok=16, d_sem=16, d_syn=8, n_heads=4, local_heads=4, n_loops=2)
+        cfg = PatchKLMConfig(
+            vocab_size=32, patch_size=4, d_tok=16, d_sem=16, d_syn=8, n_heads=4, local_heads=4, n_loops=2
+        )
         par = ParallelPatchKLM(cfg).eval()
         hier = HierarchicalPatchKLM(cfg).eval()
 
-        seq1 = torch.randint(0, 32, (2, 20))  # 5 patches of K=4
+        seq1 = torch.randint(0, 32, (2, 20))
         seq2 = seq1.clone()
-        # Mutate patch 3 onward -> predictions for patches 0..2 (in_patches[:, :3]) must match!
         seq2[:, 12:] = (seq2[:, 12:] + 1) % 32
 
         in1, tgt1 = seq1[:, :-4].reshape(2, 4, 4), seq1[:, 4:].reshape(2, 4, 4)
@@ -143,24 +154,111 @@ class TestKLMPyTorch(unittest.TestCase):
             p2 = par(in2)["logits"]
             self.assertLess((p1[:, :3, :, :] - p2[:, :3, :, :]).abs().max().item(), 1e-5)
 
-            # For HierarchicalPatchKLM: mutating tgt_patches[:, :, 2:] must NOT change logits for slots 0..1!
             tgt_mut = tgt1.clone()
             tgt_mut[:, :, 2:] = (tgt_mut[:, :, 2:] + 1) % 32
             h1 = hier(in1, tgt1)["logits"]
             h2 = hier(in1, tgt_mut)["logits"]
             self.assertLess((h1[:, :, :2, :] - h2[:, :, :2, :]).abs().max().item(), 1e-5)
 
-            # Verify autoregressive generate shapes
             gen_p = par.generate(in1[:, :2, :], max_new_patches=3, temperature=0.0)
             gen_h = hier.generate(in1[:, :2, :], max_new_patches=3, temperature=0.0)
             self.assertEqual(gen_p.shape, (2, 20))
             self.assertEqual(gen_h.shape, (2, 20))
 
-    def test_klm3d_backward_physics_and_starmap(self) -> None:
+    def test_incremental_kv_cache_exact_equivalence(self) -> None:
+        """Verify KV/Conv-cached incremental stepping matches full-sequence forward to float32 precision."""
+        from klm.config import KLMConfig, PatchKLMConfig
+        from klm.model import KLMLatentTrajectory, MinimalKLM3D
+        from klm.patch import ParallelPatchKLM
+
+        torch.manual_seed(7)
+        # 1. MinimalKLM3D
+        m_cfg = KLMConfig(vocab_size=32, d_sem=24, d_syn=8, rank=12, n_heads=4, n_loops=2)
+        m = MinimalKLM3D(m_cfg).eval()
+        x = torch.randint(0, 32, (2, 10))
+        with torch.no_grad():
+            full_logits = m(x)["logits"]
+            out = m(x[:, :6], return_caches=True)
+            caches, prev_p = out["caches"], out["last_p_sem"]
+            step_outs = [out["logits"]]
+            for t in range(6, 10):
+                out = m(x[:, t : t + 1], caches=caches, prev_p_sem=prev_p, start_pos=t, return_caches=True)
+                caches, prev_p = out["caches"], out["last_p_sem"]
+                step_outs.append(out["logits"])
+            inc_logits = torch.cat(step_outs, dim=1)
+        self.assertLess((full_logits - inc_logits).abs().max().item(), 1e-5)
+
+        # 2. KLMLatentTrajectory
+        lat_m = KLMLatentTrajectory(d_sem=16, d_syn=8, n_heads=4, n_loops=2).eval()
+        p_seq = torch.nn.functional.normalize(torch.randn(2, 10, 16), dim=-1)
+        with torch.no_grad():
+            full_p = lat_m(p_seq)["p_pred"]
+            lo = lat_m(p_seq[:, :6], return_caches=True)
+            lc, lp = lo["caches"], lo["last_p"]
+            p_steps = [lo["p_pred"]]
+            for t in range(6, 10):
+                lo = lat_m(p_seq[:, t : t + 1], caches=lc, prev_p=lp, start_pos=t, return_caches=True)
+                lc, lp = lo["caches"], lo["last_p"]
+                p_steps.append(lo["p_pred"])
+            inc_p = torch.cat(p_steps, dim=1)
+        self.assertLess((full_p - inc_p).abs().max().item(), 1e-5)
+
+        # 3. ParallelPatchKLM & HierarchicalPatchKLM
+        pcfg = PatchKLMConfig(vocab_size=32, patch_size=4, d_tok=16, d_sem=16, d_syn=8, n_heads=4, local_heads=4, n_loops=2)
+        pm = ParallelPatchKLM(pcfg).eval()
+        patches = torch.randint(0, 32, (2, 8, 4))
+        with torch.no_grad():
+            full_pl = pm(patches)["logits"]
+            po = pm(patches[:, :5], return_caches=True)
+            pc, pp = po["caches"], po["last_p_sem"]
+            pl_steps = [po["logits"]]
+            for n in range(5, 8):
+                po = pm(patches[:, n : n + 1], caches=pc, prev_p_sem=pp, start_pos=n, return_caches=True)
+                pc, pp = po["caches"], po["last_p_sem"]
+                pl_steps.append(po["logits"])
+            inc_pl = torch.cat(pl_steps, dim=1)
+        self.assertLess((full_pl - inc_pl).abs().max().item(), 1e-5)
+
+        # 4. HierarchicalPatchKLM greedy generate cached vs uncached exact match
+        from klm.patch import HierarchicalPatchKLM
+
+        hm = HierarchicalPatchKLM(pcfg).eval()
+        prompt_p = patches[:1, :4, :]
+        with torch.no_grad():
+            gen_cached = hm.generate(prompt_p, max_new_patches=3, temperature=0.0)
+            # Manual uncached reference
+            ref_p = prompt_p.clone()
+            for _ in range(3):
+                ctx_last = hm.backbone(ref_p)[0][:, -1:, :]
+                loc = ref_p[:, -1:, -2:]
+                slots = []
+                for _s in range(4):
+                    nxt = hm._decode_local(ctx_last, loc)[:, 0, -1, :].argmax(dim=-1, keepdim=True)
+                    slots.append(nxt)
+                    loc = torch.cat([loc, nxt.unsqueeze(1)], dim=2)
+                ref_p = torch.cat([ref_p, torch.cat(slots, dim=1).unsqueeze(1)], dim=1)
+        self.assertTrue(torch.equal(gen_cached, ref_p.reshape(1, -1)))
+
+        # 5. KLM3DPhysics KV-cached rollout vs uncached rollout exact match (within max_context)
+        from klm.model import KLM3DPhysics, causal_diff
+
+        phys = KLM3DPhysics(d_hidden=12, n_heads=4, n_loops=2, floor_z=0.0, box_xy=2.0).eval()
+        init_pos = torch.randn(2, 4, 3).abs() + 0.5
+        with torch.no_grad():
+            roll_cached = phys.rollout(init_pos, steps=6, max_context=16)
+            traj_ref = init_pos.clone()
+            vel_ref = causal_diff(init_pos)
+            for _ in range(6):
+                ro = phys(traj_ref, vel_seq=vel_ref)
+                traj_ref = torch.cat([traj_ref, ro["pos_pred"][:, -1:, :]], dim=1)
+                vel_ref = torch.cat([vel_ref, ro["vel_pred"][:, -1:, :]], dim=1)
+        self.assertLess((roll_cached - traj_ref).abs().max().item(), 1e-5)
+
+    def test_klm3d_backward_physics_and_dual_starmap(self) -> None:
         from klm.config import KLMConfig
         from klm.losses import KLMPhysicsLoss, KLMTextLoss
         from klm.model import KLM3DPhysics, MinimalKLM3D
-        from klm.starmap_model import KLMUnifiedStarMap
+        from klm.starmap_model import DualOctreeStarMap, KLMUnifiedStarMap
 
         cfg = KLMConfig(vocab_size=32, d_sem=24, d_syn=8, rank=12, n_heads=4, n_loops=2)
         model = MinimalKLM3D(cfg)
@@ -170,6 +268,7 @@ class TestKLMPyTorch(unittest.TestCase):
         loss = KLMTextLoss()(out, y, model.emb_sem.weight, model.emb_syn.weight)["loss"]
         loss.backward()
         self.assertIsNotNone(model.shared_block.alpha.grad)
+        self.assertIsNotNone(model.shared_block.surprise_gate_gain.grad)
 
         phys = KLM3DPhysics(d_hidden=12, n_heads=4, n_loops=2, floor_z=0.0, box_xy=2.0)
         pos = torch.randn(2, 10, 3).abs()
@@ -179,19 +278,23 @@ class TestKLMPyTorch(unittest.TestCase):
         self.assertIsNotNone(phys.base_acc.grad)
         self.assertIsNotNone(phys.shared_block.alpha.grad)
 
-        # Phase-space rollout bounds check
         roll = phys.rollout(pos[:, :4, :], steps=8)
         self.assertEqual(roll.shape, (2, 12, 3))
         self.assertTrue(torch.all(roll[:, 4:, 2] >= -1e-5))
 
-        # End-to-end Stage 3 StarMap forward + retrieval smoke test
-        sm_model = KLMUnifiedStarMap(d_sem=16, d_syn=8, n_heads=4, n_loops=2)
-        lat = torch.nn.functional.normalize(torch.randn(10, 16), dim=-1)
-        tree = Octree3DStarMap(half_size=10.0, capacity=4)
-        sm_model.index_latents(tree, lat, [f"k_{i}" for i in range(10)], list(range(10)))
-        coords, hits = sm_model.navigate_and_retrieve(lat[:5].unsqueeze(0), tree, k=3)
-        self.assertEqual(coords.shape, (1, 3))
-        self.assertEqual(len(hits[0]), 3)
+        # End-to-end Dual-3D StarMap forward + retrieval smoke test
+        sm_model = KLMUnifiedStarMap(d_sem=16, d_syn=8, n_heads=4, n_loops=2, n_maps=2)
+        lat = torch.nn.functional.normalize(torch.randn(12, 16), dim=-1)
+        dmap = DualOctreeStarMap(half_size=10.0, capacity=4)
+        coords = sm_model.index_dual_latents(dmap, lat, [f"k_{i}" for i in range(12)], list(range(12)))
+        self.assertEqual(coords.shape, (12, 2, 3))
+        self.assertEqual(len(dmap), 12)
+        hits = dmap.query_union(
+            (float(coords[0, 0, 0]), float(coords[0, 0, 1]), float(coords[0, 0, 2])),
+            (float(coords[0, 1, 0]), float(coords[0, 1, 1]), float(coords[0, 1, 2])),
+            k_each=4,
+        )
+        self.assertEqual(hits[0][1].key, "k_0")
 
 
 if __name__ == "__main__":

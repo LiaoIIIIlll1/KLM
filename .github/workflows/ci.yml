@@ -124,7 +124,7 @@ jobs:
           path: stage1_3d_rollout.png
           if-no-files-found: ignore
 
-      - name: "Stage 2A - Real Text Benchmark (MinimalKLM3D v3 vs TinyTransformer)"
+      - name: "Stage 2A - Real Text Benchmark (MinimalKLM3D v4 vs TinyTransformer)"
         run: |
           set -o pipefail
           STEPS="${{ inputs.stage2_steps || '250' }}"
@@ -196,7 +196,7 @@ jobs:
             cat stage1.log || true
             echo '```'
             echo ""
-            echo "### Stage 2A: Real Text (MinimalKLM3D v3 vs TinyTransformer)"
+            echo "### Stage 2A: Real Text (MinimalKLM3D v4 vs TinyTransformer)"
             echo '```text'
             cat stage2.log || true
             echo '```'

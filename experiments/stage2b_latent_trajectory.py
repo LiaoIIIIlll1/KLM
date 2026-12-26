@@ -7,142 +7,14 @@ on strictly leak-free TinyShakespeare continuous semantic chunks (Train-only TF-
 
 import argparse
 import os
-import re
 import sys
-import urllib.request
-from collections import Counter
-from typing import List, Tuple
+from typing import List
 
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-TINYSHAKESPEARE_URL = (
-    "https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt"
-)
-
-FALLBACK_CORPUS = (
-    "Before we proceed any further, hear me speak. You are all resolved rather to die than to famish. "
-    "First, you know Caius Marcius is chief enemy to the people. Let us kill him, and we will have corn at our own price. "
-    "The noble senate guards the granary while the hungry citizens gather in the square with staves and clubs. "
-    "However, Menenius steps forward with calm words, telling the fable of the belly and the rebellious limbs. "
-    "Meanwhile, messengers arrive from the frontier announcing that the Volscians are in arms and marching toward Rome. "
-    "Caius Marcius welcomes the war with fierce pride, eager to meet Aufidius on the bloody field of Corioli. "
-    "Across the sea, a winter storm rises over the cliffs, driving the wooden ships away from the harbor lights. "
-    "Inside the palace, the queen reads the sealed letter in silence, knowing that the truce will break before dawn. "
-    "Yet the young prince rides through the forest alone, seeking counsel from the old hermit beside the river. "
-) * 60
-
-
-def load_text(data_path: str, cache_path: str, offline: bool) -> Tuple[str, str]:
-    """Load local text, cached TinyShakespeare, downloaded TinyShakespeare, or offline fallback."""
-    if data_path:
-        with open(data_path, encoding="utf-8") as f:
-            return f.read(), f"local:{data_path}"
-
-    if os.path.exists(cache_path) and os.path.getsize(cache_path) > 10_000:
-        with open(cache_path, encoding="utf-8") as f:
-            return f.read(), f"cached:{cache_path}"
-
-    if not offline:
-        try:
-            os.makedirs(os.path.dirname(cache_path) or ".", exist_ok=True)
-            req = urllib.request.Request(
-                TINYSHAKESPEARE_URL,
-                headers={"User-Agent": "KLM-Stage2B-Latent/1.0"},
-            )
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                raw = resp.read().decode("utf-8")
-            with open(cache_path, "w", encoding="utf-8") as f:
-                f.write(raw)
-            return raw, "tinyshakespeare"
-        except Exception as exc:
-            print(f"  [Info] TinyShakespeare download skipped ({exc}); using offline fallback.")
-
-    return FALLBACK_CORPUS, "offline_fallback"
-
-
-def build_latent_manifold_with_chunks(
-    text: str,
-    chunk_size: int = 16,
-    stride: int = 8,
-    max_words: int = 140000,
-    tfidf_vocab: int = 1200,
-    d_sem: int = 24,
-) -> Tuple[np.ndarray, np.ndarray, List[str], List[str]]:
-    """Project real text chunks into a leak-free continuous semantic manifold via Train-only TF-IDF + SVD."""
-    words = re.findall(r"[A-Za-z']+", text.lower())
-    if max_words > 0 and len(words) > max_words:
-        words = words[:max_words]
-
-    split_word = int(0.88 * len(words))
-    train_words, val_words = words[:split_word], words[split_word:]
-
-    def make_chunks(w_list: List[str]) -> List[List[str]]:
-        return [
-            w_list[i : i + chunk_size]
-            for i in range(0, len(w_list) - chunk_size + 1, stride)
-        ]
-
-    train_chunks = make_chunks(train_words)
-    val_chunks = make_chunks(val_words)
-
-    counts = Counter(train_words)
-    vocab = [w for w, _ in counts.most_common(tfidf_vocab)]
-    w2i = {w: i for i, w in enumerate(vocab)}
-    V = len(vocab)
-
-    df = np.zeros(V, dtype=np.float64)
-    for ch in train_chunks:
-        for w in set(ch):
-            idx = w2i.get(w)
-            if idx is not None:
-                df[idx] += 1.0
-    idf = np.log((len(train_chunks) + 1.0) / (df + 1.0)) + 1.0
-
-    def chunks_to_tfidf(chunks: List[List[str]]) -> np.ndarray:
-        mat = np.zeros((len(chunks), V), dtype=np.float32)
-        for r, ch in enumerate(chunks):
-            for w in ch:
-                idx = w2i.get(w)
-                if idx is not None:
-                    mat[r, idx] += 1.0
-        mat *= idf.astype(np.float32)
-        norms = np.linalg.norm(mat, axis=1, keepdims=True) + 1e-8
-        return mat / norms
-
-    X_train = chunks_to_tfidf(train_chunks)
-    X_val = chunks_to_tfidf(val_chunks)
-
-    mean_vec = X_train.mean(axis=0, keepdims=True)
-    Xc_train = X_train - mean_vec
-    cov = (Xc_train.T @ Xc_train) / max(1, len(Xc_train))
-    eigvals, eigvecs = np.linalg.eigh(cov)
-    top_idx = np.argsort(eigvals)[::-1][:d_sem]
-    basis = eigvecs[:, top_idx].astype(np.float32)
-
-    def project_unit(X: np.ndarray) -> np.ndarray:
-        Z = (X - mean_vec) @ basis
-        Z /= np.linalg.norm(Z, axis=1, keepdims=True) + 1e-8
-        return Z.astype(np.float32)
-
-    train_texts = [" ".join(ch) for ch in train_chunks]
-    val_texts = [" ".join(ch) for ch in val_chunks]
-    return project_unit(X_train), project_unit(X_val), train_texts, val_texts
-
-
-def build_latent_manifold(
-    text: str,
-    chunk_size: int = 16,
-    stride: int = 8,
-    max_words: int = 140000,
-    tfidf_vocab: int = 1200,
-    d_sem: int = 24,
-) -> Tuple[np.ndarray, np.ndarray]:
-    train_lat, val_lat, _, _ = build_latent_manifold_with_chunks(
-        text, chunk_size, stride, max_words, tfidf_vocab, d_sem
-    )
-    return train_lat, val_lat
+from experiments._data import build_latent_manifold, load_text
 
 
 def save_stage2b_plot(
@@ -169,7 +41,7 @@ def save_stage2b_plot(
     fig, axes = plt.subplots(1, 3, figsize=(16, 4.8))
 
     ax1 = axes[0]
-    ax1.plot(eval_steps, klm_cos_1, marker="o", lw=2.0, label="KLMLatent v3", color="tab:green")
+    ax1.plot(eval_steps, klm_cos_1, marker="o", lw=2.0, label="KLMLatent v4", color="tab:green")
     ax1.plot(eval_steps, tf_cos_1, marker="s", lw=2.0, ls="--", label="TransformerLatent", color="tab:blue")
     ax1.set_title("Held-Out 1-Step Semantic Cosine Sim")
     ax1.set_xlabel("Training Step")
@@ -179,7 +51,7 @@ def save_stage2b_plot(
 
     ax2 = axes[1]
     horizons = list(range(1, len(klm_horizon_cos) + 1))
-    ax2.plot(horizons, klm_horizon_cos, marker="o", lw=2.0, label="KLMLatent v3 (Symplectic)", color="tab:green")
+    ax2.plot(horizons, klm_horizon_cos, marker="o", lw=2.0, label="KLMLatent v4 (Symplectic)", color="tab:green")
     ax2.plot(horizons, tf_horizon_cos, marker="s", lw=2.0, ls="--", label="TransformerLatent", color="tab:blue")
     ax2.plot(horizons, copy_horizon_cos, lw=1.4, ls=":", label="Copy-Last Baseline", color="gray")
     ax2.set_title("Autoregressive Latent Rollout (1-16 Steps)")
@@ -198,10 +70,10 @@ def save_stage2b_plot(
     )
     ax3.set_ylim(0.0, 1.05)
     ax3.set_ylabel("Mean Reflection Gate g_t")
-    ax3.set_title("Spontaneous Sparse Gate (Zero Penalty)")
+    ax3.set_title("Causal Surprise Gate (Zero Penalty)")
     ax3.grid(True, axis="y", alpha=0.3)
 
-    fig.suptitle("KLM Stage 2B (v2) — Continuous Semantic Manifold Trajectory (TinyShakespeare)", fontsize=12)
+    fig.suptitle("KLM Stage 2B (v3) — Continuous Semantic Manifold Trajectory (TinyShakespeare)", fontsize=12)
     plt.tight_layout()
     out_dir = os.path.dirname(os.path.abspath(plot_path))
     if out_dir:

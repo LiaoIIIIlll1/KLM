@@ -1,15 +1,10 @@
-"""Stage 2C (v2): Multi-Token Patch KLM (K=4) — Parallel MTP & Hierarchical Boundary-Aware Local-AR.
+"""Stage 2C (v3): Multi-Token Patch KLM v4 (K=4) — Parallel MTP & FiLM Hierarchical Local-AR.
 
-Uses first-class klm.ParallelPatchKLM and klm.HierarchicalPatchKLM (KLM3DBlock v3 backbone +
-strictly causal boundary-lookback local attention decoder) on real TinyShakespeare (512 vocab):
-
-Mode 1 — Parallel Multi-Token Prediction (K=4 tokens predicted simultaneously):
-  - ParallelPatchKLM        vs  ParallelPatchTransformer (parameter-matched)
-  - Joint 4-token PPL, per-slot CE (t+1..t+4), reflection gate g_t.
-
-Mode 2 — Hierarchical Patch-KLM vs Standard Single-Token Transformer (1:1 parameter-matched):
-  - HierarchicalPatchKLM    vs  SingleTokenTransformer (exact same held-out target tokens!)
-  - Direct apples-to-apples held-out PPL + long-context throughput scaling (T=48, 128, 256, 512).
+Evaluates KLM v0.4.0 Multi-Token Patch architectures on TinyShakespeare (512 vocab):
+  - Mode 1: ParallelPatchKLM v4 vs ParallelPatchTransformer (parameter-matched)
+  - Mode 2: HierarchicalPatchKLM v4 (FiLM + CausalSDPA + 1/sqrt(d) init) vs SingleTokenTransformer
+            (strictly parameter-matched ~86k params, exact same held-out targets!)
+  - Benchmarks BOTH long-context forward throughput (T=48..512) AND incremental KV-cached generation!
 """
 
 import argparse
@@ -18,60 +13,11 @@ import os
 import re
 import sys
 import time
-import urllib.request
-from collections import Counter
-from typing import Dict, List, Tuple
+from typing import List
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-TINYSHAKESPEARE_URL = (
-    "https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt"
-)
-
-FALLBACK_CORPUS = (
-    "Before we proceed any further, hear me speak. You are all resolved rather to die than to famish. "
-    "First, you know Caius Marcius is chief enemy to the people. Let us kill him, and we will have corn at our own price. "
-    "The noble senate guards the granary while the hungry citizens gather in the square with staves and clubs. "
-    "However, Menenius steps forward with calm words, telling the fable of the belly and the rebellious limbs. "
-    "Meanwhile, messengers arrive from the frontier announcing that the Volscians are in arms and marching toward Rome. "
-    "Caius Marcius welcomes the war with fierce pride, eager to meet Aufidius on the bloody field of Corioli. "
-) * 50
-
-
-def load_text(data_path: str, cache_path: str, offline: bool) -> Tuple[str, str]:
-    if data_path:
-        with open(data_path, encoding="utf-8") as f:
-            return f.read(), f"local:{data_path}"
-    if os.path.exists(cache_path) and os.path.getsize(cache_path) > 10_000:
-        with open(cache_path, encoding="utf-8") as f:
-            return f.read(), f"cached:{cache_path}"
-    if not offline:
-        try:
-            os.makedirs(os.path.dirname(cache_path) or ".", exist_ok=True)
-            req = urllib.request.Request(
-                TINYSHAKESPEARE_URL,
-                headers={"User-Agent": "KLM-Stage2C-MultiToken/1.0"},
-            )
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                raw = resp.read().decode("utf-8")
-            with open(cache_path, "w", encoding="utf-8") as f:
-                f.write(raw)
-            return raw, "tinyshakespeare"
-        except Exception as exc:
-            print(f"  [Info] TinyShakespeare download skipped ({exc}); using offline fallback.")
-    return FALLBACK_CORPUS, "offline_fallback"
-
-
-def tokenize_words(text: str) -> List[str]:
-    return re.findall(r"[A-Za-z']+|[.,!?;:]", text.lower())
-
-
-def build_vocab(tokens: List[str], max_vocab: int) -> Tuple[Dict[str, int], Dict[int, str]]:
-    counts = Counter(tokens)
-    vocab = ["<unk>"] + [tok for tok, _ in counts.most_common(max_vocab - 1)]
-    stoi = {tok: i for i, tok in enumerate(vocab)}
-    itos = {i: tok for i, tok in enumerate(vocab)}
-    return stoi, itos
+from experiments._data import build_vocab, load_text, tokenize_words
 
 
 def save_stage2c_plot(
@@ -101,9 +47,8 @@ def save_stage2c_plot(
 
     fig, axes = plt.subplots(2, 2, figsize=(13.5, 8.6))
 
-    # Panel 1: Mode 1 — Parallel K=4 Patch PPL
     ax1 = axes[0, 0]
-    ax1.plot(eval_steps, m1_klm_ppl, marker="o", lw=2.0, label=f"ParallelPatchKLM (g={gate_m1:.2f})", color="tab:green")
+    ax1.plot(eval_steps, m1_klm_ppl, marker="o", lw=2.0, label=f"ParallelPatchKLM v4 (g={gate_m1:.2f})", color="tab:green")
     ax1.plot(eval_steps, m1_tf_ppl, marker="s", lw=2.0, ls="--", label="ParallelPatchTransformer", color="tab:blue")
     ax1.set_title("Mode 1: Parallel K=4 Patch PPL")
     ax1.set_xlabel("Training Step")
@@ -111,34 +56,32 @@ def save_stage2c_plot(
     ax1.grid(True, alpha=0.3)
     ax1.legend(fontsize=8.5)
 
-    # Panel 2: Mode 2 — Hierarchical Patch-KLM vs Single-Token Transformer
     ax2 = axes[0, 1]
-    ax2.plot(eval_steps, m2_klm_ppl, marker="o", lw=2.0, label=f"HierarchicalPatchKLM (g={gate_m2:.2f})", color="tab:green")
+    ax2.plot(eval_steps, m2_klm_ppl, marker="o", lw=2.0, label=f"HierarchicalPatchKLM v4 (g={gate_m2:.2f})", color="tab:green")
     ax2.plot(eval_steps, m2_tf_ppl, marker="s", lw=2.0, ls="--", label="SingleTokenTransformer", color="tab:blue")
-    ax2.set_title("Mode 2: Hierarchical Patch-KLM vs 1-Token TF")
+    ax2.set_title("Mode 2: FiLM Hierarchical Patch-KLM vs 1-Token TF")
     ax2.set_xlabel("Training Step")
     ax2.set_ylabel("Held-Out PPL (lower is better)")
     ax2.grid(True, alpha=0.3)
     ax2.legend(fontsize=8.5)
 
-    # Panel 3: Mode 1 Per-Slot CE Breakdown (t+1 .. t+4)
     ax3 = axes[1, 0]
     slots = [f"t+{i + 1}" for i in range(len(m1_klm_slots))]
     x = list(range(len(slots)))
     w = 0.35
-    ax3.bar([i - w / 2 for i in x], m1_klm_slots, width=w, label="ParallelPatchKLM", color="tab:green", alpha=0.85)
+    ax3.bar([i - w / 2 for i in x], m1_klm_slots, width=w, label="ParallelPatchKLM v4", color="tab:green", alpha=0.85)
     ax3.bar([i + w / 2 for i in x], m1_tf_slots, width=w, label="ParallelPatchTF", color="tab:blue", alpha=0.85)
     ax3.set_xticks(x)
     ax3.set_xticklabels(slots)
     ax3.set_ylabel("Held-Out Cross-Entropy")
+    ax3.set_ylim(0.0, 5.6)
     ax3.set_title("Mode 1 Per-Slot Horizon CE (K=4)")
     ax3.grid(True, axis="y", alpha=0.3)
-    ax3.legend(fontsize=8.5)
+    ax3.legend(fontsize=8.5, loc="upper right")
 
-    # Panel 4: Long-Context Forward Throughput Scaling (T=48..512)
     ax4 = axes[1, 1]
-    ax4.plot(seq_lens, [v / 1000.0 for v in tps_par_klm], marker="^", lw=2.0, label="ParallelPatchKLM (K=4)", color="tab:olive")
-    ax4.plot(seq_lens, [v / 1000.0 for v in tps_hier_klm], marker="o", lw=2.0, label="HierarchicalPatchKLM (K=4)", color="tab:green")
+    ax4.plot(seq_lens, [v / 1000.0 for v in tps_par_klm], marker="^", lw=2.0, label="ParallelPatchKLM v4 (K=4)", color="tab:olive")
+    ax4.plot(seq_lens, [v / 1000.0 for v in tps_hier_klm], marker="o", lw=2.0, label="HierarchicalPatchKLM v4 (K=4)", color="tab:green")
     ax4.plot(seq_lens, [v / 1000.0 for v in tps_st_tf], marker="s", lw=2.0, ls="--", label="SingleTokenTransformer", color="tab:blue")
     ax4.set_title("Long-Context Forward Throughput Scaling (CPU)")
     ax4.set_xlabel("Context Length T (tokens)")
@@ -146,7 +89,7 @@ def save_stage2c_plot(
     ax4.grid(True, alpha=0.3)
     ax4.legend(fontsize=8.5)
 
-    fig.suptitle("KLM Stage 2C (v2) — Multi-Token Patch (K=4): PPL & 16x Attention Scaling", fontsize=12.5)
+    fig.suptitle("KLM Stage 2C (v3) — Multi-Token Patch (K=4): FiLM CausalSDPA & 16x Attention Scaling", fontsize=12.5)
     plt.tight_layout()
     out_dir = os.path.dirname(os.path.abspath(plot_path))
     if out_dir:
@@ -198,19 +141,20 @@ def run_experiment(args: argparse.Namespace) -> None:
         pe = torch.zeros(seq_len, d_model, device=dev, dtype=torch.float32)
         pe[:, 0::2] = torch.sin(pos * div)
         pe[:, 1::2] = torch.cos(pos * div[: pe[:, 1::2].size(1)])
-        return pe.unsqueeze(0)
+        return (0.1 * pe).unsqueeze(0)
 
-    # Mode 1B: Parameter-matched ParallelPatchTransformer
     class ParallelPatchTransformer(nn.Module):
         def __init__(self, v_size: int) -> None:
             super().__init__()
             self.tok_emb = nn.Embedding(v_size, 28)
+            nn.init.normal_(self.tok_emb.weight, std=1.0 / math.sqrt(28))
             self.in_proj = nn.Linear(K * 28, 64)
             layer = nn.TransformerEncoderLayer(
                 d_model=64, nhead=4, dim_feedforward=192, dropout=0.05, batch_first=True, norm_first=True
             )
             self.enc = nn.TransformerEncoder(layer, num_layers=1, enable_nested_tensor=False)
             self.out_proj = nn.Linear(64, K * 28)
+            self.logit_scale = nn.Parameter(torch.tensor(1.0))
             self.vocab_bias = nn.Parameter(torch.zeros(v_size))
 
         def forward(self, patch_ids: torch.Tensor) -> torch.Tensor:
@@ -219,14 +163,14 @@ def run_experiment(args: argparse.Namespace) -> None:
             h = self.in_proj(flat) + sinusoidal_pos_emb(N, 64, patch_ids.device)
             h = self.enc(h, mask=make_causal_mask(N, patch_ids.device))
             pred_tok = self.out_proj(h).reshape(B, N, K, 28)
-            return torch.matmul(pred_tok, self.tok_emb.weight.T) + self.vocab_bias
+            return self.logit_scale * torch.matmul(pred_tok, self.tok_emb.weight.T) + self.vocab_bias
 
-    # Mode 2B: Parameter-matched SingleTokenTransformer (zero-param sinusoidal pos for fair T=48..512 scaling)
     class SingleTokenTransformer(nn.Module):
-        def __init__(self, v_size: int, d_model: int = 44) -> None:
+        def __init__(self, v_size: int, d_model: int = 52) -> None:
             super().__init__()
             self.d_model = d_model
             self.emb = nn.Embedding(v_size, d_model)
+            nn.init.normal_(self.emb.weight, std=1.0 / math.sqrt(d_model))
             layer = nn.TransformerEncoderLayer(
                 d_model=d_model, nhead=4, dim_feedforward=d_model * 4, dropout=0.05, batch_first=True, norm_first=True
             )
@@ -243,9 +187,10 @@ def run_experiment(args: argparse.Namespace) -> None:
         vocab_size=vocab_size, patch_size=K, d_tok=28, d_sem=48, d_syn=16,
         n_heads=4, local_heads=4, n_loops=2, max_patches=256,
     )
+    # Strictly parameter-matched (~86.7k vs SingleTokenTransformer d_model=52 ~86.9k)
     cfg_m2 = PatchKLMConfig(
         vocab_size=vocab_size, patch_size=K, d_tok=40, d_sem=36, d_syn=12,
-        n_heads=4, local_heads=4, n_loops=2, max_patches=256,
+        n_heads=4, local_heads=4, n_loops=2, max_patches=256, local_ffn_dim=80,
     )
 
     m1_klm = ParallelPatchKLM(cfg_m1).to(device)
@@ -256,7 +201,7 @@ def run_experiment(args: argparse.Namespace) -> None:
     def nparams(m: nn.Module) -> int:
         return sum(p.numel() for p in m.parameters())
 
-    print(f"[Stage 2C v2: Multi-Token Patch KLM (K={K})] Source={source_name} | Vocab={vocab_size} | Device={device}")
+    print(f"[Stage 2C v3: FiLM CausalSDPA Patch KLM (K={K})] Source={source_name} | Vocab={vocab_size} | Device={device}")
     print(f"  Mode 1 (Parallel K={K}):     ParallelPatchKLM={nparams(m1_klm):,} | ParallelPatchTF={nparams(m1_tf):,}")
     print(f"  Mode 2 (Hierarchical vs 1T): HierarchicalPatchKLM={nparams(m2_klm):,} | SingleTokenTF={nparams(m2_tf):,}")
 
@@ -299,7 +244,7 @@ def run_experiment(args: argparse.Namespace) -> None:
         opts[0].zero_grad()
         o1 = m1_klm(in_p)
         loss1 = F.cross_entropy(o1["logits"].reshape(-1, vocab_size), tgt_p.reshape(-1))
-        loss1 = loss1 + 0.10 * cosine_inertia(o1["p_hat"], o1["p_sem"])
+        loss1 = loss1 + 0.05 * cosine_inertia(o1["p_hat"], o1["p_sem"])
         loss1.backward()
         torch.nn.utils.clip_grad_norm_(m1_klm.parameters(), 1.0)
         opts[0].step()
@@ -319,7 +264,9 @@ def run_experiment(args: argparse.Namespace) -> None:
         opts[2].zero_grad()
         o2 = m2_klm(in_p, tgt_p)
         loss2 = F.cross_entropy(o2["logits"].reshape(-1, vocab_size), tgt_p.reshape(-1))
-        loss2 = loss2 + 0.10 * cosine_inertia(o2["p_hat"], o2["p_sem"]) + args.w_gate_sparse * o2["gate"].mean()
+        loss2 = loss2 + 0.05 * cosine_inertia(o2["p_hat"], o2["p_sem"])
+        if args.w_gate_sparse > 0.0:
+            loss2 = loss2 + args.w_gate_sparse * o2["gate"].mean()
         loss2.backward()
         torch.nn.utils.clip_grad_norm_(m2_klm.parameters(), 1.0)
         opts[2].step()
@@ -390,7 +337,7 @@ def run_experiment(args: argparse.Namespace) -> None:
                 f"[M2 AR] HierKLM PPL={p2k:6.2f} (g={g2:.2f}) vs 1T-TF PPL={p2t:6.2f}"
             )
 
-    # Benchmark forward throughput scaling across T = 48, 128, 256, 512 tokens
+    # Benchmark forward throughput scaling (T=48..512) + KV-cached autoregressive generation
     seq_lens = [48, 128, 256, 512]
     tps_par_klm, tps_hier_klm, tps_st_tf = [], [], []
     with torch.no_grad():
@@ -420,7 +367,22 @@ def run_experiment(args: argparse.Namespace) -> None:
                 m2_tf(x_tok[:, :-1])
             tps_st_tf.append((B_bench * T * reps) / max(1e-6, time.perf_counter() - t0))
 
-    print("\n[Stage 2C Summary: Per-Slot Horizon CE & Long-Context Throughput Scaling]")
+        # KV-cached 64-token generation speed (warmed up, averaged over 5 runs)
+        prompt_gen = val_data[: 8 * K].reshape(1, 8, K).to(device)
+        m1_klm.generate(prompt_gen, max_new_patches=4, temperature=0.0)
+        m2_klm.generate(prompt_gen, max_new_patches=4, temperature=0.0)
+        gen_reps = 5
+        t0 = time.perf_counter()
+        for _ in range(gen_reps):
+            m1_klm.generate(prompt_gen, max_new_patches=16, temperature=0.0)
+        ms_gen_par = (time.perf_counter() - t0) * 1000.0 / gen_reps
+
+        t0 = time.perf_counter()
+        for _ in range(gen_reps):
+            m2_klm.generate(prompt_gen, max_new_patches=16, temperature=0.0)
+        ms_gen_hier = (time.perf_counter() - t0) * 1000.0 / gen_reps
+
+    print("\n[Stage 2C Summary: Per-Slot Horizon CE, Long-Context Scaling & KV-Cached Generation]")
     print("  Mode 1 ParallelPatchKLM slots (t+1..t+4): " + " | ".join(f"{v:.3f}" for v in m1_klm_slots_final))
     print("  Mode 1 ParallelPatchTF  slots (t+1..t+4): " + " | ".join(f"{v:.3f}" for v in m1_tf_slots_final))
     for T, tp, th, tt in zip(seq_lens, tps_par_klm, tps_hier_klm, tps_st_tf, strict=True):
@@ -428,13 +390,13 @@ def run_experiment(args: argparse.Namespace) -> None:
             f"  Throughput @ T={T:3d} -> ParallelKLM: {tp:9,.0f} tok/s | "
             f"HierKLM: {th:9,.0f} tok/s ({th / tt:.2f}x vs 1T-TF) | 1T-TF: {tt:9,.0f} tok/s"
         )
+    print(f"  KV-Cached Generate (64 new tokens) -> ParallelKLM: {ms_gen_par:.1f} ms | HierKLM: {ms_gen_hier:.1f} ms")
 
-    # Sample hierarchical generation from unseen validation prompt
     prompt_p = val_data[: 2 * K].reshape(1, 2, K).to(device)
     gen_ids = m2_klm.generate(prompt_p, max_new_patches=6, temperature=0.8)
     decoded = " ".join(itos[i] for i in gen_ids[0].tolist())
     decoded = re.sub(r"\s+([.,!?;:])", r"\1", decoded)
-    print(f"\n[HierarchicalPatchKLM Generation (unseen val prompt)]\n  {decoded}")
+    print(f"\n[HierarchicalPatchKLM KV-Cached Generation (unseen val prompt)]\n  {decoded}")
 
     if args.plot_path:
         save_stage2c_plot(
@@ -456,7 +418,7 @@ def run_experiment(args: argparse.Namespace) -> None:
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Stage 2C v2: Multi-Token Patch KLM (K=4) Benchmark")
+    p = argparse.ArgumentParser(description="Stage 2C v3: FiLM CausalSDPA Multi-Token Patch KLM (K=4)")
     p.add_argument("--data-path", type=str, default="")
     p.add_argument("--cache-path", type=str, default="data/tinyshakespeare.txt")
     p.add_argument("--offline", action="store_true")
@@ -466,8 +428,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--block-size", type=int, default=48)
     p.add_argument("--batch-size", type=int, default=24)
     p.add_argument("--steps", type=int, default=250)
-    p.add_argument("--lr", type=float, default=3e-3)
-    p.add_argument("--w-gate-sparse", type=float, default=0.0005)
+    p.add_argument("--lr", type=float, default=3.5e-3)
+    p.add_argument("--w-gate-sparse", type=float, default=0.0)
     p.add_argument("--plot-path", type=str, default="stage2c_multitoken_klm.png")
     p.add_argument("--seed", type=int, default=42)
     return p.parse_args()

@@ -10,15 +10,11 @@ import math
 import os
 import re
 import sys
-import urllib.request
-from collections import Counter
 from typing import Dict, List, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-TINYSHAKESPEARE_URL = (
-    "https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt"
-)
+from experiments._data import build_vocab, load_text, tokenize_words
 
 FUNCTION_WORDS = {
     "the", "a", "an", "of", "to", "in", "is", "are", "was", "were", "be", "been",
@@ -35,67 +31,6 @@ TURN_TOKENS = {
     "while", "whereas", "nevertheless", "therefore", "nay", "nor",
     ".", "!", "?", ";", ":",
 }
-
-FALLBACK_CORPUS = (
-    "Before we proceed any further, hear me speak. "
-    "You are all resolved rather to die than to famish. "
-    "First, you know Caius Marcius is chief enemy to the people. "
-    "We know it, we know it. Let us kill him, and we will have corn at our own price. "
-    "No more talking on it; let it be done: away, away! "
-    "One word, good citizens. We are accounted poor citizens, the patricians good. "
-    "What authority surfeits on would relieve us: if they would yield us but the superfluity, "
-    "while it were wholesome, we might guess they relieved us humanely; "
-    "but they think we are too dear: the leanness that afflicts us is as an inventory to particularize their abundance. "
-    "However, patience must be measured against necessity, because hunger breaks stone walls. "
-    "The noble senate cares for order, yet the common crowd cries for bread in the square. "
-    "A smooth argument moves forward by habit, but a sharp objection turns the whole debate around. "
-    "When winter arrives, the river slows under ice; therefore the boats stay tied along the wooden pier. "
-    "The watchman climbs the tower every evening, although the fog hides the distant hills from sight. "
-    "If the messenger reaches the gate before dawn, the council will open the eastern road at once. "
-    "Otherwise, the riders must wait until the storm passes over the valley and clears the ridge. "
-) * 35
-
-
-def load_text(data_path: str, cache_path: str, offline: bool) -> Tuple[str, str]:
-    """Load local file, cached TinyShakespeare, downloaded TinyShakespeare, or offline fallback."""
-    if data_path:
-        with open(data_path, encoding="utf-8") as f:
-            return f.read(), f"local:{data_path}"
-
-    if os.path.exists(cache_path) and os.path.getsize(cache_path) > 10_000:
-        with open(cache_path, encoding="utf-8") as f:
-            return f.read(), f"cached:{cache_path}"
-
-    if not offline:
-        try:
-            os.makedirs(os.path.dirname(cache_path) or ".", exist_ok=True)
-            req = urllib.request.Request(
-                TINYSHAKESPEARE_URL,
-                headers={"User-Agent": "KLM-Stage2-Benchmark/1.0"},
-            )
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                raw = resp.read().decode("utf-8")
-            with open(cache_path, "w", encoding="utf-8") as f:
-                f.write(raw)
-            return raw, "tinyshakespeare"
-        except Exception as exc:
-            print(f"  [Info] TinyShakespeare download skipped ({exc}); using offline fallback.")
-
-    return FALLBACK_CORPUS, "offline_fallback"
-
-
-def tokenize_words(text: str) -> List[str]:
-    """Split text into lowercase words and standalone punctuation marks."""
-    return re.findall(r"[A-Za-z']+|[.,!?;:]", text.lower())
-
-
-def build_vocab(tokens: List[str], max_vocab: int) -> Tuple[Dict[str, int], Dict[int, str]]:
-    """Build top-K word vocabulary with <unk> at index 0."""
-    counts = Counter(tokens)
-    vocab = ["<unk>"] + [tok for tok, _ in counts.most_common(max_vocab - 1)]
-    stoi = {tok: i for i, tok in enumerate(vocab)}
-    itos = {i: tok for i, tok in enumerate(vocab)}
-    return stoi, itos
 
 
 def classify_token(tok: str) -> str:
@@ -129,7 +64,7 @@ def save_stage2_plot(
     fig, axes = plt.subplots(1, 3, figsize=(16, 4.8))
 
     ax1 = axes[0]
-    ax1.plot(eval_steps, klm_ppls, marker="o", lw=2.0, label="MinimalKLM3D v3", color="tab:green")
+    ax1.plot(eval_steps, klm_ppls, marker="o", lw=2.0, label="MinimalKLM3D v4", color="tab:green")
     ax1.plot(eval_steps, tf_ppls, marker="s", lw=2.0, ls="--", label="TinyTransformer", color="tab:blue")
     ax1.set_title("Held-Out Validation Perplexity")
     ax1.set_xlabel("Training Step")
@@ -166,7 +101,7 @@ def save_stage2_plot(
     ax3.set_title("Gate Profile (Red = Turn/Punct)")
     ax3.grid(True, axis="y", alpha=0.3)
 
-    fig.suptitle("KLM Stage 2A (v3) — Single-Token Text Benchmark & Diagnostic Boundary", fontsize=12)
+    fig.suptitle("KLM Stage 2A (v4) — Single-Token Text Benchmark & Causal Surprise Gate", fontsize=12)
     plt.tight_layout()
     out_dir = os.path.dirname(os.path.abspath(plot_path))
     if out_dir:
@@ -224,12 +159,14 @@ def run_experiment(args: argparse.Namespace) -> None:
     klm = MinimalKLM3D(cfg).to(device)
     klm_params = sum(p.numel() for p in klm.parameters())
 
-    # 2. Parameter-matched TinyTransformer baseline (~80k params)
+    # 2. Parameter-matched TinyTransformer baseline (~80k params, fair 1/sqrt(d) init)
     class TinyTransformer(nn.Module):
         def __init__(self, vocab_size: int, d_model: int = 48, n_heads: int = 4) -> None:
             super().__init__()
             self.emb = nn.Embedding(vocab_size, d_model)
             self.pos = nn.Embedding(args.block_size, d_model)
+            nn.init.normal_(self.emb.weight, std=1.0 / math.sqrt(d_model))
+            nn.init.normal_(self.pos.weight, std=0.02)
             layer = nn.TransformerEncoderLayer(
                 d_model=d_model,
                 nhead=n_heads,
@@ -255,10 +192,10 @@ def run_experiment(args: argparse.Namespace) -> None:
     tf_params = sum(p.numel() for p in tf.parameters())
 
     print(
-        f"[Stage 2A v3: KLM3DBlock v3 Substep + Readout Transition] Source={source_name} | "
+        f"[Stage 2A v4: KLM3DBlock v4 CausalSDPA + Surprise Gate + 1/sqrt(r) Init] Source={source_name} | "
         f"Tokens={len(tokens):,} | Vocab={vocab_size} (unk={unk_rate * 100:.1f}%) | Device={device}"
     )
-    print(f"  MinimalKLM3D v3 params: {klm_params:,}")
+    print(f"  MinimalKLM3D v4 params: {klm_params:,}")
     print(f"  TinyTransformer params: {tf_params:,}")
 
     opt_klm = torch.optim.AdamW(klm.parameters(), lr=args.lr, weight_decay=1e-2)
