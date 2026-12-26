@@ -129,10 +129,20 @@ jobs:
           path: stage2c_multitoken_klm.png
           if-no-files-found: ignore
 
-      - name: Stage 3 — 3D Octree Semantic Star-Map Demo
+      - name: Stage 3 — Unified Kinematic Evolution + 3D Octree Star-Map Benchmark
         run: |
           set -o pipefail
-          python experiments/stage3_unified_starmap.py | tee stage3.log
+          python experiments/stage3_unified_starmap.py \
+            --steps 200 \
+            --plot-path stage3_unified_starmap.png | tee stage3.log
+
+      - name: Upload Stage 3 unified Star-Map plot artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage3-unified-starmap-plot
+          path: stage3_unified_starmap.png
+          if-no-files-found: ignore
 
       - name: Publish benchmark summary
         if: always()
