@@ -1,4 +1,4 @@
-"""Loss functions for KLM: dual-stage Boosting supervision, orthogonality, and rollout stability."""
+"""Loss functions for KLM: dual-stage Boosting supervision, orthogonality, and bounce-weighted physics loss."""
 
 from typing import Dict
 
@@ -45,7 +45,6 @@ class KLMTextLoss(nn.Module):
             loss_inertia = torch.zeros_like(loss_final)
 
         # 3. Orthogonality penalty between semantic and syntax projection subspaces
-        # emb_sem_weight: [d_sem, rank], emb_syn_weight: [d_syn, rank]
         if emb_syn_weight.numel() > 0:
             sem_norm = F.normalize(emb_sem_weight, dim=-1, eps=1e-6)
             syn_norm = F.normalize(emb_syn_weight, dim=-1, eps=1e-6)
@@ -78,11 +77,16 @@ class KLMTextLoss(nn.Module):
 
 
 class KLMPhysicsLoss(nn.Module):
-    """Dual-stage 3D trajectory loss (final corrected position + coarse inertia supervision)."""
+    """Dual-stage 3D trajectory loss with automatic bounce-frame upweighting.
 
-    def __init__(self, w_inertia: float = 0.25) -> None:
+    Free-fall frames make up >90% of a trajectory; upweighting high-acceleration
+    collision frames forces the Householder reflection gate to fire cleanly on bounces.
+    """
+
+    def __init__(self, w_inertia: float = 0.25, bounce_boost: float = 1.5) -> None:
         super().__init__()
         self.w_inertia = w_inertia
+        self.bounce_boost = bounce_boost
 
     def forward(
         self,
@@ -94,7 +98,19 @@ class KLMPhysicsLoss(nn.Module):
         coarse = outputs["pos_coarse"][:, 1:, :]
         tgt = target_pos[:, 1:, :]
 
-        loss_final = F.mse_loss(pred, tgt)
+        sq_err = (pred - tgt) ** 2  # [B, T-1, 3]
+        if tgt.size(1) > 2 and self.bounce_boost > 0.0:
+            dv = tgt[:, 1:, :] - tgt[:, :-1, :]
+            acc = F.pad(dv[:, 1:, :] - dv[:, :-1, :], (0, 0, 1, 1))
+            acc_mag = acc.norm(dim=-1, keepdim=True)
+            med = acc_mag.median().clamp_min(1e-4)
+            # Smooth gravity frames have ratio ~1.0 (weight=1.0); bounces spike >3x (weight up to 16x)
+            bounce_weight = 1.0 + self.bounce_boost * F.relu(acc_mag / med - 2.0).clamp_max(10.0)
+            loss_final = (sq_err * bounce_weight).mean()
+        else:
+            loss_final = sq_err.mean()
+
+        # Keep inertia supervision unweighted so coarse branch focuses purely on smooth gravity
         loss_inertia = F.mse_loss(coarse, tgt)
         total = loss_final + self.w_inertia * loss_inertia
         return {
