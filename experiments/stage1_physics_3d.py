@@ -1,4 +1,10 @@
-"""Stage 1 MVP (v3.1): 3D Free-Fall + Floor/Wall Bounce with 12-Step Rollout & Gentle Gate Sparsity."""
+"""Stage 1 MVP (v4): 3D Free-Fall + 5-Wall Bounce with Phase-Space Symplectic KLM3DPhysics.
+
+Compares parameter-matched (~2.8k params):
+  - KLM3DPhysics (v4): Velocity-blind KLM3DBlock v3 inertia + dimensionless TOI penetration
+    detector + learned 5-surface normal basis + 2-pass inelastic Householder reflection.
+  - BaselineMLP: Parameter-matched residual MLP trained with identical multi-step rollout loss.
+"""
 
 import argparse
 import os
@@ -68,7 +74,7 @@ def save_rollout_plot(
     plot_path: str,
     box_xy: float = 2.0,
 ) -> None:
-    """Save a 3-panel visualization (3D path, Z-height over 1000 steps, reflection gate trace)."""
+    """Save a 3-panel visualization (3D path, Z-height over 1000 steps, reflection gate spikes)."""
     try:
         import matplotlib
 
@@ -81,13 +87,13 @@ def save_rollout_plot(
     T = gt.shape[0]
     t_axis = np.arange(T)
 
-    fig = plt.figure(figsize=(15, 4.8), dpi=140)
-    fig.suptitle(f"KLM3DPhysics vs BaselineMLP — {T}-Step Autoregressive 3D Rollout", fontsize=12)
+    fig = plt.figure(figsize=(15.5, 4.8), dpi=140)
+    fig.suptitle(f"KLM3DPhysics (v4) vs BaselineMLP — {T}-Step Autoregressive 3D Rollout", fontsize=12)
 
     ax1 = fig.add_subplot(1, 3, 1, projection="3d")
     vis_n = min(250, T)
     ax1.plot(gt[:vis_n, 0], gt[:vis_n, 1], gt[:vis_n, 2], label="Ground Truth", color="#1f77b4", lw=1.8)
-    ax1.plot(klm_pred[:vis_n, 0], klm_pred[:vis_n, 1], klm_pred[:vis_n, 2], label="KLM3DPhysics", color="#2ca02c", lw=1.5, ls="--")
+    ax1.plot(klm_pred[:vis_n, 0], klm_pred[:vis_n, 1], klm_pred[:vis_n, 2], label="KLM3DPhysics v4", color="#2ca02c", lw=1.5, ls="--")
     mlp_clip = np.clip(mlp_pred[:vis_n], -box_xy * 2.0, box_xy * 2.0)
     ax1.plot(mlp_clip[:, 0], mlp_clip[:, 1], mlp_clip[:, 2], label="BaselineMLP (clipped)", color="#d62728", lw=1.0, alpha=0.65)
     ax1.set_title(f"3D Path (first {vis_n} steps)")
@@ -96,18 +102,18 @@ def save_rollout_plot(
     ax1.set_zlabel("Z (Height)")
     ax1.set_xlim(-box_xy * 1.1, box_xy * 1.1)
     ax1.set_ylim(-box_xy * 1.1, box_xy * 1.1)
-    ax1.set_zlim(-0.2, max(3.6, float(gt[:, 2].max()) + 0.3))
+    ax1.set_zlim(-0.2, max(2.0, float(gt[:vis_n, 2].max()) + 0.5))
     ax1.legend(fontsize=8, loc="upper right")
 
     ax2 = fig.add_subplot(1, 3, 2)
     ax2.plot(t_axis, gt[:, 2], label="Ground Truth Z", color="#1f77b4", lw=1.3)
-    ax2.plot(t_axis, klm_pred[:, 2], label="KLM3DPhysics Z", color="#2ca02c", lw=1.2, ls="--")
+    ax2.plot(t_axis, klm_pred[:, 2], label="KLM3DPhysics v4 Z", color="#2ca02c", lw=1.2, ls="--")
     ax2.plot(t_axis, np.clip(mlp_pred[:, 2], -1.0, 5.0), label="BaselineMLP Z (clipped)", color="#d62728", lw=0.9, alpha=0.6)
     ax2.axhline(0.0, color="black", lw=0.8, ls=":")
     ax2.set_title(f"Height Z(t) over {T} Steps")
     ax2.set_xlabel("Step")
     ax2.set_ylabel("Z")
-    ax2.set_ylim(-0.6, max(4.0, float(gt[:, 2].max()) + 0.5))
+    ax2.set_ylim(-0.2, max(1.5, float(gt[:, 2].max()) + 0.4))
     ax2.grid(alpha=0.25)
     ax2.legend(fontsize=8)
 
@@ -119,7 +125,7 @@ def save_rollout_plot(
     ax3_r = ax3.twinx()
     ax3_r.plot(np.arange(g_n), gate_trace[:g_n], label="Reflection Gate g_t", color="#ff7f0e", lw=1.3, alpha=0.9)
     ax3_r.set_ylabel("g_t", color="#ff7f0e")
-    ax3_r.set_ylim(0.0, 1.05)
+    ax3_r.set_ylim(-0.02, 1.05)
     ax3.set_title(f"Reflection Gate g_t vs Bounces (0-{g_n})")
     ax3.grid(alpha=0.25)
 
@@ -138,7 +144,7 @@ def run_experiment(args: argparse.Namespace) -> None:
     import torch.nn.functional as F
 
     from klm.losses import KLMPhysicsLoss
-    from klm.model import KLM3DPhysics
+    from klm.model import KLM3DPhysics, causal_diff
 
     torch.manual_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -153,11 +159,11 @@ def run_experiment(args: argparse.Namespace) -> None:
     train_t = torch.from_numpy(train_np).to(device)
     val_t = torch.from_numpy(val_np).to(device)
 
-    klm = KLM3DPhysics(d_hidden=16, n_heads=4, n_loops=2, floor_z=0.0, box_xy=2.0).to(device)
+    klm = KLM3DPhysics(d_hidden=12, n_heads=4, n_loops=2, floor_z=0.0, box_xy=2.0).to(device)
     klm_params = sum(p.numel() for p in klm.parameters())
 
     class BaselineMLP(nn.Module):
-        def __init__(self, hidden: int = 36) -> None:
+        def __init__(self, hidden: int = 47) -> None:
             super().__init__()
             self.net = nn.Sequential(
                 nn.Linear(9, hidden),
@@ -190,18 +196,31 @@ def run_experiment(args: argparse.Namespace) -> None:
     steps_per_epoch = max(1, args.n_train // batch_size)
     total_steps = args.epochs * steps_per_epoch
 
-    print(f"[Stage 1 v3.1: 3D Physics + 12-Step Rollout + Gentle Sparse Gate] Device={device}")
+    print(f"[Stage 1 v4: Phase-Space Symplectic KLM3DPhysics vs Parameter-Matched MLP] Device={device}")
     print(f"  KLM3DPhysics params: {klm_params:,} | Total Adam steps: {total_steps}")
     print(f"  BaselineMLP  params: {mlp_params:,}")
 
-    opt_klm = torch.optim.AdamW(klm.parameters(), lr=5e-3, weight_decay=1e-4)
+    opt_klm = torch.optim.AdamW(
+        [
+            {"params": [klm.base_acc, klm.surface_normal_basis.weight], "lr": 1.5e-2, "weight_decay": 0.0},
+            {
+                "params": [
+                    p
+                    for n, p in klm.named_parameters()
+                    if n not in ("base_acc", "surface_normal_basis.weight")
+                ],
+                "lr": 6e-3,
+                "weight_decay": 1e-4,
+            },
+        ]
+    )
     opt_mlp = torch.optim.AdamW(mlp.parameters(), lr=5e-3, weight_decay=1e-4)
-    sched_klm = torch.optim.lr_scheduler.CosineAnnealingLR(opt_klm, T_max=total_steps, eta_min=3e-4)
-    sched_mlp = torch.optim.lr_scheduler.CosineAnnealingLR(opt_mlp, T_max=total_steps, eta_min=3e-4)
+    sched_klm = torch.optim.lr_scheduler.CosineAnnealingLR(opt_klm, T_max=total_steps, eta_min=1e-4)
+    sched_mlp = torch.optim.lr_scheduler.CosineAnnealingLR(opt_mlp, T_max=total_steps, eta_min=1e-4)
 
-    criterion = KLMPhysicsLoss(w_inertia=0.25, bounce_boost=2.0, w_gate_sparse=0.001)
+    criterion = KLMPhysicsLoss(w_inertia=2.0, bounce_boost=10.0, w_gate_sparse=0.02)
 
-    roll_ctx = 8
+    roll_ctx = 6
     roll_k = args.train_rollout_k
     warmup_epochs = max(1, args.epochs // 4)
 
@@ -231,17 +250,21 @@ def run_experiment(args: argparse.Namespace) -> None:
             # --- Train KLM3DPhysics ---
             klm.train()
             opt_klm.zero_grad()
-            out_klm = klm(xb, noise_std=0.003)
-            loss_dict = criterion(out_klm, yb)
+            out_klm = klm(xb, noise_std=0.0005)
+            loss_dict = criterion(out_klm, yb, input_pos=xb)
             total_klm = loss_dict["loss"]
 
             if use_rollout and sub is not None:
-                ctx = sub[:, :roll_ctx, :]
+                ctx_p = sub[:, :roll_ctx, :]
+                ctx_v = causal_diff(ctx_p)
                 preds = []
                 for _ in range(roll_k):
-                    nxt = klm(ctx[:, -roll_ctx:, :])["pos_pred"][:, -1:, :]
-                    preds.append(nxt)
-                    ctx = torch.cat([ctx, nxt], dim=1)
+                    ro = klm(ctx_p[:, -8:, :], vel_seq=ctx_v[:, -8:, :])
+                    nxt_p = ro["pos_pred"][:, -1:, :]
+                    nxt_v = ro["vel_pred"][:, -1:, :]
+                    preds.append(nxt_p)
+                    ctx_p = torch.cat([ctx_p, nxt_p], dim=1)
+                    ctx_v = torch.cat([ctx_v, nxt_v], dim=1)
                 loss_klm_roll = F.mse_loss(torch.cat(preds, dim=1), roll_tgt)
                 total_klm = total_klm + args.w_rollout * loss_klm_roll
             else:
@@ -255,7 +278,7 @@ def run_experiment(args: argparse.Namespace) -> None:
             # --- Train BaselineMLP ---
             mlp.train()
             opt_mlp.zero_grad()
-            pred_mlp = mlp(xb + torch.randn_like(xb) * 0.003)
+            pred_mlp = mlp(xb + torch.randn_like(xb) * 0.0005)
             loss_mlp = F.mse_loss(pred_mlp[:, 1:, :], yb[:, 1:, :])
             total_mlp = loss_mlp
 
@@ -289,11 +312,16 @@ def run_experiment(args: argparse.Namespace) -> None:
     with torch.no_grad():
         val_out = klm(val_t[:, :160, :])
         gates = val_out["reflection_gate"].squeeze(-1).cpu().numpy()
-        vz = np.diff(val_np[:, :160, 2], axis=1)
+        dv = np.diff(val_np[:, :161, :], axis=1)
         bounce_mask = np.zeros((val_np.shape[0], 160), dtype=bool)
-        bounce_mask[:, 1:-1] = (vz[:, :-1] < 0.0) & (vz[:, 1:] > 0.0)
+        bounce_mask[:, 1:] = (
+            ((dv[:, :-1, 2] < 0.0) & (dv[:, 1:, 2] > 0.0))
+            | ((dv[:, :-1, 0] * dv[:, 1:, 0]) < 0.0)
+            | ((dv[:, :-1, 1] * dv[:, 1:, 1]) < 0.0)
+        )
         gate_bounce = float(gates[bounce_mask].mean()) if bounce_mask.any() else 0.0
         gate_free = float(gates[~bounce_mask].mean())
+        learned_normals = F.normalize(klm.surface_normal_basis.weight.T, dim=-1).cpu().numpy()
 
     init_ctx = val_t[:, :4, :]
     gt_future = val_t[:, 4 : 4 + args.rollout_steps, :]
@@ -312,30 +340,34 @@ def run_experiment(args: argparse.Namespace) -> None:
         print(f"    BaselineMLP  -> MSE: {m_mse:10.5f} | Floor Penetration: {m_pen:.2f}%")
 
     print("\n[Long-Horizon Rollout Evaluation]")
-    report_horizon(120)
-    if args.rollout_steps != 120:
+    for horizon in (20, 120):
+        report_horizon(horizon)
+    if args.rollout_steps not in (20, 120):
         report_horizon(args.rollout_steps)
-    print(f"  [Reflection Gate Sparsity] Free-fall mean={gate_free:.3f} | Bounce mean={gate_bounce:.3f}")
+    print(f"  [Reflection Gate Sparsity] Free-fall mean={gate_free:.4f} | Bounce mean={gate_bounce:.4f} (ratio={gate_bounce/max(gate_free,1e-6):.1f}x)")
+    print("  [Learned 5-Surface Unit Normals (floor, +x, -x, +y, -y)]:")
+    for name, vec in zip(("floor", "+x", "-x", "+y", "-y"), learned_normals):
+        print(f"    {name:5s}: [{vec[0]:+.3f}, {vec[1]:+.3f}, {vec[2]:+.3f}]")
 
     if args.plot_path:
         save_rollout_plot(
             gt=gt_future[0].cpu().numpy(),
             klm_pred=klm_roll[0].cpu().numpy(),
             mlp_pred=mlp_roll[0].cpu().numpy(),
-            gate_trace=gates[0],
+            gate_trace=gates[0, 4 : 4 + 150],
             plot_path=args.plot_path,
             box_xy=2.0,
         )
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Stage 1 v3.1: 3D Physics KLM 1000-Step Benchmark")
+    p = argparse.ArgumentParser(description="Stage 1 v4: Phase-Space Symplectic 3D Physics Benchmark")
     p.add_argument("--n-train", type=int, default=128)
     p.add_argument("--batch-size", type=int, default=32)
-    p.add_argument("--seq-len", type=int, default=48)
+    p.add_argument("--seq-len", type=int, default=64)
     p.add_argument("--epochs", type=int, default=100)
-    p.add_argument("--train-rollout-k", type=int, default=12)
-    p.add_argument("--w-rollout", type=float, default=0.5)
+    p.add_argument("--train-rollout-k", type=int, default=10)
+    p.add_argument("--w-rollout", type=float, default=1.5)
     p.add_argument("--rollout-steps", type=int, default=1000)
     p.add_argument("--plot-path", type=str, default="stage1_3d_rollout.png")
     p.add_argument("--seed", type=int, default=42)

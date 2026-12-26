@@ -1,15 +1,8 @@
-"""Stage 2 v2: MinimalKLM3D vs Parameter-Matched TinyTransformer on Real Text.
+"""Stage 2A (v3): MinimalKLM3D v3 vs Parameter-Matched TinyTransformer on Real Text.
 
-Upgrades over Stage 2 v1:
-  1. Uses real non-repeating text (TinyShakespeare auto-downloaded with offline fallback)
-     and word+punctuation tokenization so content words, function words, and logical turns
-     map to distinct trajectory tokens.
-  2. Strict held-out validation set (last 10% of corpus) reporting both CE and Perplexity (PPL).
-  3. Lightweight reflection-gate sparsity regularization to prevent g_t saturation (~0.93 -> sparse).
-  4. Quantitative diagnostics for:
-       - Semantic (d_sem) vs Syntax (d_syn) orthogonal subspace energy ratio across word classes
-       - Reflection gate g_t activation on logical turns/punctuation vs smooth flow
-       - 3-panel diagnostic figure (stage2_text_analysis.png) for CI artifact inspection
+Demonstrates both the massive PPL jump from KLM3DBlock v3 (substep symplectic integration,
+intra-block causal error, residual adapter fusion, readout projection) and the residual
+structural limitation of single-token discrete trajectories that motivates Stage 2B/2C.
 """
 
 import argparse
@@ -123,9 +116,10 @@ def save_stage2_plot(
     sample_tokens: List[str],
     sample_gates: List[float],
 ) -> None:
-    """Generate a 3-panel Stage 2 diagnostic plot for CI artifacts."""
+    """Generate a 3-panel Stage 2A diagnostic plot for CI artifacts."""
     try:
         import matplotlib
+
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
     except ImportError:
@@ -134,9 +128,8 @@ def save_stage2_plot(
 
     fig, axes = plt.subplots(1, 3, figsize=(16, 4.8))
 
-    # Panel 1: Held-out Validation PPL curve
     ax1 = axes[0]
-    ax1.plot(eval_steps, klm_ppls, marker="o", lw=2.0, label="MinimalKLM3D", color="tab:green")
+    ax1.plot(eval_steps, klm_ppls, marker="o", lw=2.0, label="MinimalKLM3D v3", color="tab:green")
     ax1.plot(eval_steps, tf_ppls, marker="s", lw=2.0, ls="--", label="TinyTransformer", color="tab:blue")
     ax1.set_title("Held-Out Validation Perplexity")
     ax1.set_xlabel("Training Step")
@@ -144,7 +137,6 @@ def save_stage2_plot(
     ax1.grid(True, alpha=0.3)
     ax1.legend()
 
-    # Panel 2: Orthogonal Subspace Share (d_sem vs d_syn norm ratio)
     ax2 = axes[1]
     cats = ["content", "function", "turn"]
     labels = ["Content\nWords", "Function\nWords", "Turns &\nPunct"]
@@ -161,7 +153,6 @@ def save_stage2_plot(
     ax2.grid(True, axis="y", alpha=0.3)
     ax2.legend(loc="lower right", fontsize=8)
 
-    # Panel 3: Token-level Reflection Gate g_t on a validation snippet
     ax3 = axes[2]
     n_show = min(28, len(sample_tokens))
     toks = sample_tokens[:n_show]
@@ -175,11 +166,14 @@ def save_stage2_plot(
     ax3.set_title("Gate Profile (Red = Turn/Punct)")
     ax3.grid(True, axis="y", alpha=0.3)
 
-    fig.suptitle("KLM Stage 2 — Real Text Generalization, Orthogonal Decoupling & Sparse Gate", fontsize=12)
+    fig.suptitle("KLM Stage 2A (v3) — Single-Token Text Benchmark & Diagnostic Boundary", fontsize=12)
     plt.tight_layout()
+    out_dir = os.path.dirname(os.path.abspath(plot_path))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
     plt.savefig(plot_path, dpi=140)
     plt.close(fig)
-    print(f"  [Saved Stage 2 analysis plot -> {plot_path}]")
+    print(f"  [Saved Stage 2A analysis plot -> {plot_path}]")
 
 
 def run_experiment(args: argparse.Namespace) -> None:
@@ -215,15 +209,17 @@ def run_experiment(args: argparse.Namespace) -> None:
         y = torch.stack([src[i + 1 : i + args.block_size + 1] for i in ix]).to(device)
         return x, y
 
-    # 1. MinimalKLM3D (~80k params)
+    # 1. MinimalKLM3D v3 (~79k params)
     cfg = KLMConfig(
         vocab_size=vocab_size,
-        d_sem=64,
+        d_sem=56,
         d_syn=16,
-        rank=36,
+        rank=48,
         n_heads=4,
-        n_loops=3,
+        n_loops=2,
         dropout=0.05,
+        max_pos=128,
+        init_temperature=0.5,
     )
     klm = MinimalKLM3D(cfg).to(device)
     klm_params = sum(p.numel() for p in klm.parameters())
@@ -259,10 +255,10 @@ def run_experiment(args: argparse.Namespace) -> None:
     tf_params = sum(p.numel() for p in tf.parameters())
 
     print(
-        f"[Stage 2 v2.3: Scaled Distance + Basin Bias + Syntax Pos] Source={source_name} | "
+        f"[Stage 2A v3: KLM3DBlock v3 Substep + Readout Transition] Source={source_name} | "
         f"Tokens={len(tokens):,} | Vocab={vocab_size} (unk={unk_rate * 100:.1f}%) | Device={device}"
     )
-    print(f"  MinimalKLM3D    params: {klm_params:,}")
+    print(f"  MinimalKLM3D v3 params: {klm_params:,}")
     print(f"  TinyTransformer params: {tf_params:,}")
 
     opt_klm = torch.optim.AdamW(klm.parameters(), lr=args.lr, weight_decay=1e-2)
@@ -270,12 +266,9 @@ def run_experiment(args: argparse.Namespace) -> None:
     sched_klm = torch.optim.lr_scheduler.CosineAnnealingLR(opt_klm, T_max=args.steps, eta_min=args.lr * 0.1)
     sched_tf = torch.optim.lr_scheduler.CosineAnnealingLR(opt_tf, T_max=args.steps, eta_min=args.lr * 0.1)
 
-    klm_loss_fn = KLMTextLoss(w_inertia=0.10, w_ortho=0.05, w_smooth=0.005)
-
-    # Build a mask of non-turn token IDs so gate sparsity gently suppresses smooth-flow firing
+    klm_loss_fn = KLMTextLoss(w_inertia=0.05, w_ortho=0.05, w_smooth=0.005)
     turn_id_set = {idx for tok, idx in stoi.items() if tok in TURN_TOKENS}
 
-    # Fixed validation batches for low-variance evaluation
     val_gen = torch.Generator().manual_seed(args.seed + 999)
     val_batches = [get_batch(val_data, gen=val_gen) for _ in range(12)]
 
@@ -304,13 +297,11 @@ def run_experiment(args: argparse.Namespace) -> None:
     for step in range(1, args.steps + 1):
         xb, yb = get_batch(train_data)
 
-        # Train MinimalKLM3D
         klm.train()
         opt_klm.zero_grad()
-        out = klm(xb, coord_noise_std=0.015)
+        out = klm(xb, coord_noise_std=0.01)
         ld = klm_loss_fn(out, yb, klm.emb_sem.weight, klm.emb_syn.weight)
 
-        # Gentle gate sparsity on non-turn tokens so g_t stays low on smooth semantic flow
         is_smooth = torch.ones_like(xb, dtype=out["reflection_gate"].dtype)
         for tid in turn_id_set:
             is_smooth = is_smooth * (xb != tid).to(is_smooth.dtype)
@@ -322,7 +313,6 @@ def run_experiment(args: argparse.Namespace) -> None:
         opt_klm.step()
         sched_klm.step()
 
-        # Train TinyTransformer
         tf.train()
         opt_tf.zero_grad()
         tf_logits = tf(xb)
@@ -345,7 +335,6 @@ def run_experiment(args: argparse.Namespace) -> None:
                 f"TF val_CE={v_tf:.4f} (PPL={ppl_tf:6.2f})"
             )
 
-    # Diagnostic Analysis: Orthogonal Subspace Split & Gate Activation by Token Class
     klm.eval()
     gate_by_cat: Dict[str, List[float]] = {"content": [], "function": [], "turn": []}
     sem_share_by_cat: Dict[str, List[float]] = {"content": [], "function": [], "turn": []}
@@ -353,11 +342,10 @@ def run_experiment(args: argparse.Namespace) -> None:
     with torch.no_grad():
         for xv, _ in val_batches:
             v_out = klm(xv)
-            p_sem = v_out["p_pred"]              # [B, T, d_sem] (post-loop apples-to-apples with h_syn)
-            h_syn = v_out["h_syn"]               # [B, T, d_syn]
-            gates = v_out["reflection_gate"].squeeze(-1)  # [B, T]
+            p_sem = v_out["p_pred"]
+            h_syn = v_out["h_syn"]
+            gates = v_out["reflection_gate"].squeeze(-1)
 
-            # Normalize by sqrt(dim) so 64-dim d_sem and 16-dim d_syn are compared per-dimension
             sem_rms = p_sem.norm(dim=-1) / math.sqrt(cfg.d_sem)
             syn_rms = h_syn.norm(dim=-1) / math.sqrt(cfg.d_syn)
             sem_frac = sem_rms / (sem_rms + syn_rms + 1e-8)
@@ -370,7 +358,6 @@ def run_experiment(args: argparse.Namespace) -> None:
                     gate_by_cat[cat].append(float(gates[b, t].item()))
                     sem_share_by_cat[cat].append(float(sem_frac[b, t].item()))
 
-        # Sample snippet for panel 3 visualization
         sample_x = val_batches[0][0][0:1]
         sample_out = klm(sample_x)
         sample_tokens = [itos[int(i)] for i in sample_x[0].tolist()]
@@ -391,7 +378,6 @@ def run_experiment(args: argparse.Namespace) -> None:
             f"mean gate g_t={g_mean:.3f}"
         )
 
-    # Sample generation with manifold snapping on an unseen validation prompt
     prompt = val_data[:8].unsqueeze(0).to(device)
     gen = klm.generate(prompt, max_new_tokens=28, temperature=0.8, snap_manifold=True)
     decoded = " ".join(itos[i] for i in gen[0].tolist())
@@ -411,7 +397,7 @@ def run_experiment(args: argparse.Namespace) -> None:
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Stage 2 v2: Real Text KLM Benchmark")
+    p = argparse.ArgumentParser(description="Stage 2A v3: Real Text Single-Token KLM Benchmark")
     p.add_argument("--data-path", type=str, default="")
     p.add_argument("--cache-path", type=str, default="data/tinyshakespeare.txt")
     p.add_argument("--offline", action="store_true")
@@ -420,7 +406,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--block-size", type=int, default=48)
     p.add_argument("--batch-size", type=int, default=24)
     p.add_argument("--steps", type=int, default=250)
-    p.add_argument("--lr", type=float, default=3e-3)
+    p.add_argument("--lr", type=float, default=4e-3)
     p.add_argument("--w-gate-sparse", type=float, default=0.002)
     p.add_argument("--plot-path", type=str, default="stage2_text_analysis.png")
     p.add_argument("--seed", type=int, default=42)

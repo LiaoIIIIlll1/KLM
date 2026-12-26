@@ -1,11 +1,12 @@
 """External 3D Semantic Star-Map backed by an Octree spatial index.
 
 Allows KLM to store 0% cold facts in model weights and instead route 3D coordinates
-into an arbitrarily large external knowledge index.
+into an arbitrarily large external knowledge index with O(log N) branch-and-bound pruning
+and instant zero-retraining runtime fact insertion/updates.
 """
 
 from dataclasses import dataclass
-from typing import Any, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -111,6 +112,7 @@ class Octree3DStarMap:
             max_depth=max_depth,
         )
         self._size = 0
+        self._key_index: Dict[str, StarMapEntry] = {}
 
     def __len__(self) -> int:
         return self._size
@@ -119,20 +121,31 @@ class Octree3DStarMap:
         arr = np.asarray(coord, dtype=np.float64)
         if arr.shape != (3,):
             raise ValueError(f"Expected 3D coordinate of shape (3,), got {arr.shape}.")
-        ok = self.root.insert(StarMapEntry(coord=arr, key=key, payload=payload))
+        entry = StarMapEntry(coord=arr, key=key, payload=payload)
+        ok = self.root.insert(entry)
         if ok:
             self._size += 1
+            self._key_index[key] = entry
         return ok
 
-    def query_nearest(
+    def update_payload(self, key: str, new_payload: Any) -> bool:
+        """Hot-swap an existing fact payload in-place with zero model retraining."""
+        entry = self._key_index.get(key)
+        if entry is None:
+            return False
+        entry.payload = new_payload
+        return True
+
+    def query_nearest_with_stats(
         self, query_coord: Tuple[float, float, float], k: int = 1
-    ) -> List[Tuple[float, StarMapEntry]]:
-        """Exact k-nearest-neighbor search in 3D using branch-and-bound AABB pruning."""
+    ) -> Tuple[List[Tuple[float, StarMapEntry]], Dict[str, int]]:
+        """Exact kNN search returning both hits and branch-and-bound pruning telemetry."""
         q = np.asarray(query_coord, dtype=np.float64)
         if q.shape != (3,):
             raise ValueError(f"Expected 3D query of shape (3,), got {q.shape}.")
+        stats = {"nodes_visited": 0, "dist_evals": 0}
         if k <= 0 or self._size == 0:
-            return []
+            return [], stats
 
         best: List[Tuple[float, StarMapEntry]] = []  # sorted ascending by dist_sq
 
@@ -140,9 +153,11 @@ class Octree3DStarMap:
             worst_sq = best[-1][0] if len(best) >= k else float("inf")
             if node.min_dist_sq_to_box(q) > worst_sq:
                 return
+            stats["nodes_visited"] += 1
 
             if node.children is None:
                 for entry in node.entries:
+                    stats["dist_evals"] += 1
                     diff = entry.coord - q
                     d_sq = float(np.dot(diff, diff))
                     if len(best) < k or d_sq < best[-1][0]:
@@ -151,7 +166,6 @@ class Octree3DStarMap:
                         if len(best) > k:
                             best.pop()
             else:
-                # Visit closer child octants first for tighter pruning
                 ordered = sorted(
                     node.children, key=lambda child: child.min_dist_sq_to_box(q)
                 )
@@ -159,7 +173,23 @@ class Octree3DStarMap:
                     _search(child)
 
         _search(self.root)
-        return [(float(np.sqrt(d_sq)), entry) for d_sq, entry in best]
+        return [(float(np.sqrt(d_sq)), entry) for d_sq, entry in best], stats
+
+    def query_nearest(
+        self, query_coord: Tuple[float, float, float], k: int = 1
+    ) -> List[Tuple[float, StarMapEntry]]:
+        """Exact k-nearest-neighbor search in 3D using branch-and-bound AABB pruning."""
+        hits, _ = self.query_nearest_with_stats(query_coord, k=k)
+        return hits
+
+    def batch_query_nearest(
+        self, query_coords: np.ndarray, k: int = 1
+    ) -> List[List[Tuple[float, StarMapEntry]]]:
+        """Run exact kNN queries for a batch of [N, 3] 3D coordinates."""
+        arr = np.asarray(query_coords, dtype=np.float64)
+        if arr.ndim != 2 or arr.shape[1] != 3:
+            raise ValueError(f"Expected shape (N, 3), got {arr.shape}.")
+        return [self.query_nearest(tuple(pt.tolist()), k=k) for pt in arr]
 
     def query_radius(
         self, query_coord: Tuple[float, float, float], radius: float
@@ -185,3 +215,28 @@ class Octree3DStarMap:
         _search(self.root)
         hits.sort(key=lambda item: item[0])
         return hits
+
+    def stats(self) -> Dict[str, int]:
+        """Return structural statistics of the Octree index."""
+        total_nodes = 0
+        leaf_nodes = 0
+        max_depth = 0
+
+        def _walk(node: StarMapNode) -> None:
+            nonlocal total_nodes, leaf_nodes, max_depth
+            total_nodes += 1
+            if node.depth > max_depth:
+                max_depth = node.depth
+            if node.children is None:
+                leaf_nodes += 1
+            else:
+                for child in node.children:
+                    _walk(child)
+
+        _walk(self.root)
+        return {
+            "entries": self._size,
+            "total_nodes": total_nodes,
+            "leaf_nodes": leaf_nodes,
+            "max_depth": max_depth,
+        }

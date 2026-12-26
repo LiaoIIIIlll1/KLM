@@ -1,4 +1,4 @@
-"""KLM3D models for unified text/semantic trajectories and pure 3D physical dynamics."""
+"""KLM3D models for unified text, continuous latent trajectories, and 3D physical dynamics."""
 
 import math
 from typing import Dict, Optional, Tuple
@@ -7,7 +7,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .block import KLM3DBlock, householder_reflect
+from .block import KLM3DBlock, inelastic_householder_reflect
 from .config import KLMConfig
 
 
@@ -26,7 +26,7 @@ def causal_diff(x: torch.Tensor) -> torch.Tensor:
 
 
 class MinimalKLM3D(nn.Module):
-    """Kinematic Language Model with 3D orthogonal decoupling, looped refinement, and manifold snapping."""
+    """Kinematic Language Model v3 with substep symplectic integration and manifold snapping."""
 
     def __init__(self, config: KLMConfig) -> None:
         super().__init__()
@@ -38,7 +38,7 @@ class MinimalKLM3D(nn.Module):
         self.emb_sem = nn.Linear(config.rank, config.d_sem, bias=False)
         self.emb_syn = nn.Linear(config.rank, config.d_syn, bias=False)
 
-        # Shared looped KLM3DBlock for minimal parameter footprint
+        # Shared looped KLM3DBlock v3 for minimal parameter footprint
         self.shared_block = KLM3DBlock(
             d_sem=config.d_sem,
             d_syn=config.d_syn,
@@ -46,19 +46,22 @@ class MinimalKLM3D(nn.Module):
             kernel_size=config.kernel_size,
             dropout=config.dropout,
             detach_inertia_for_attn=config.detach_inertia_for_attn,
+            use_vel_decay=config.use_vel_decay,
         )
-        self.max_pos = 128
+        self.max_pos = config.max_pos
         self.pos_syn = nn.Embedding(self.max_pos, config.d_syn) if config.d_syn > 0 else None
         if self.pos_syn is not None:
             nn.init.normal_(self.pos_syn.weight, std=0.02)
 
         self.out_norm_sem = nn.LayerNorm(config.d_sem)
         self.out_norm_syn = nn.LayerNorm(config.d_syn) if config.d_syn > 0 else nn.Identity()
+        # Residual readout transition decouples smooth input manifold from next-token basin
+        self.readout_proj = nn.Linear(config.d_total, config.d_total)
         self.tau = nn.Parameter(torch.tensor(float(config.init_temperature)))
         # Gravitational basin bias (unigram capture radius) per vocabulary node
         self.vocab_bias = nn.Parameter(torch.zeros(config.vocab_size))
 
-        # Optional 3D projection head for routing into an external Octree3DStarMap
+        # 3D projection head for routing into an external Octree3DStarMap
         self.starmap_proj = nn.Linear(config.d_sem, 3)
 
     def get_coord_table(self) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -70,8 +73,8 @@ class MinimalKLM3D(nn.Module):
 
     def distance_logits(self, pred_full: torch.Tensor, coord_table: torch.Tensor) -> torch.Tensor:
         """Compute -||pred - E||^2 / (sqrt(D) * tau) + b_v efficiently via matmul."""
-        pred_sq = (pred_full ** 2).sum(dim=-1, keepdim=True)            # [B, T, 1]
-        table_sq = (coord_table ** 2).sum(dim=-1).view(1, 1, -1)        # [1, 1, V]
+        pred_sq = (pred_full ** 2).sum(dim=-1, keepdim=True)
+        table_sq = (coord_table ** 2).sum(dim=-1).view(1, 1, -1)
         sq_dists = (pred_sq + table_sq - 2.0 * torch.matmul(pred_full, coord_table.T)).clamp_min(0.0)
         scale = math.sqrt(float(coord_table.size(-1)))
         return -sq_dists / (scale * (F.softplus(self.tau) + 1e-4)) + self.vocab_bias
@@ -82,10 +85,10 @@ class MinimalKLM3D(nn.Module):
         coord_noise_std: float = 0.0,
     ) -> Dict[str, torch.Tensor]:
         """Forward pass returning logits, coarse inertia predictions, and diagnostic tensors."""
-        B, T = input_ids.shape
+        _, T = input_ids.shape
         low = self.emb_low(input_ids)
-        p_sem = self.emb_sem(low)  # [B, T, d_sem]
-        h_syn = self.emb_syn(low)  # [B, T, d_syn]
+        p_sem = self.emb_sem(low)
+        h_syn = self.emb_syn(low)
         if self.pos_syn is not None:
             pos_ids = torch.arange(T, device=input_ids.device).clamp_max(self.max_pos - 1).unsqueeze(0)
             h_syn = h_syn + self.pos_syn(pos_ids)
@@ -97,21 +100,19 @@ class MinimalKLM3D(nn.Module):
 
         v_sem = causal_diff(p_sem_in)
         causal_mask = make_causal_mask(T, input_ids.device)
-        prev_err = torch.zeros_like(p_sem_in)
 
         cur_p, cur_v, cur_syn = p_sem_in, v_sem, h_syn
-        p_hat_last = p_sem_in
+        p_hat_first = p_sem_in
         last_gate = None
+        dt = 1.0 / self.config.n_loops
 
-        for _ in range(self.config.n_loops):
-            cur_p, cur_v, cur_syn, p_hat_last, aux = self.shared_block(
-                cur_p, cur_v, cur_syn, prev_err, causal_mask
+        for loop_idx in range(self.config.n_loops):
+            cur_p, cur_v, cur_syn, p_hat, aux = self.shared_block(
+                cur_p, cur_v, cur_syn, prev_err=None, causal_mask=causal_mask, dt=dt, p_obs=p_sem_in
             )
+            if loop_idx == 0:
+                p_hat_first = p_hat
             last_gate = aux["reflection_gate"]
-            if T > 1:
-                prev_err = F.pad(p_sem[:, 1:, :] - p_hat_last[:, :-1, :].detach(), (0, 0, 1, 0))
-            else:
-                prev_err = torch.zeros_like(p_sem_in)
 
         sem_table, syn_table, _ = self.get_coord_table()
         sem_table_n = self.out_norm_sem(sem_table)
@@ -120,16 +121,18 @@ class MinimalKLM3D(nn.Module):
             syn_table_n = self.out_norm_syn(syn_table)
             cur_syn_n = self.out_norm_syn(cur_syn)
             coord_table = torch.cat([sem_table_n, syn_table_n], dim=-1)
-            pred_full = torch.cat([cur_p_n, cur_syn_n], dim=-1)
+            pred_cat = torch.cat([cur_p_n, cur_syn_n], dim=-1)
         else:
             coord_table = sem_table_n
-            pred_full = cur_p_n
+            pred_cat = cur_p_n
+
+        pred_full = pred_cat + self.readout_proj(pred_cat)
         logits = self.distance_logits(pred_full, coord_table)
 
         return {
             "logits": logits,
             "p_pred": cur_p,
-            "p_hat": p_hat_last,
+            "p_hat": p_hat_first,
             "p_sem": p_sem,
             "h_syn": cur_syn,
             "reflection_gate": last_gate,
@@ -148,7 +151,7 @@ class MinimalKLM3D(nn.Module):
         self.eval()
         ids = prompt_ids.clone()
         for _ in range(max_new_tokens):
-            out = self.forward(ids)
+            out = self.forward(ids[:, -self.max_pos :])
             next_logits = out["logits"][:, -1, :]
             if snap_manifold and temperature <= 0.0:
                 next_id = next_logits.argmax(dim=-1, keepdim=True)
@@ -159,18 +162,112 @@ class MinimalKLM3D(nn.Module):
         return ids
 
 
-class KLM3DPhysics(nn.Module):
-    """Pure 3D physical dynamics engine with unblocked collision gradients & 3D Householder reflection.
+class KLMLatentTrajectory(nn.Module):
+    """Continuous-manifold KLM operating directly on unit-sphere semantic chunk coordinates.
 
-    Fixes:
-      - Uses Straight-Through boundary projection (or eval-only clamp) so floor/wall penetration
-        never zeroes out autograd gradients on collision frames.
-      - Neutral gate bias (0.0) prevents chicken-and-egg dead-gate collapse when learning normals.
+    Uses KLM3DBlock v3 substep symplectic integration, learnable velocity damping, and an
+    optional 3D Star-Map routing projection head for Stage 2B and Stage 3.
     """
 
     def __init__(
         self,
-        d_hidden: int = 16,
+        d_sem: int = 24,
+        d_syn: int = 8,
+        n_heads: int = 4,
+        n_loops: int = 2,
+        kernel_size: int = 3,
+        max_pos: int = 128,
+        starmap_scale: float = 8.0,
+    ) -> None:
+        super().__init__()
+        self.d_sem = d_sem
+        self.d_syn = d_syn
+        self.n_loops = n_loops
+        self.max_pos = max_pos
+        self.starmap_scale = starmap_scale
+
+        self.syn_init = nn.Linear(d_sem, d_syn) if d_syn > 0 else None
+        self.pos_syn = nn.Embedding(max_pos, d_syn) if d_syn > 0 else None
+        if self.pos_syn is not None:
+            nn.init.normal_(self.pos_syn.weight, std=0.02)
+
+        self.shared_block = KLM3DBlock(
+            d_sem=d_sem,
+            d_syn=d_syn,
+            n_heads=n_heads,
+            kernel_size=kernel_size,
+            detach_inertia_for_attn=True,
+            use_vel_decay=True,
+        )
+        self.starmap_proj = nn.Sequential(
+            nn.Linear(d_sem, d_sem),
+            nn.SiLU(),
+            nn.Linear(d_sem, 3),
+        )
+
+    def forward(self, p_seq: torch.Tensor) -> Dict[str, torch.Tensor]:
+        B, T, _ = p_seq.shape
+        v_sem = causal_diff(p_seq)
+        if self.d_syn > 0 and self.syn_init is not None and self.pos_syn is not None:
+            pos_ids = torch.arange(T, device=p_seq.device).clamp_max(self.max_pos - 1).unsqueeze(0)
+            h_syn = self.syn_init(p_seq) + self.pos_syn(pos_ids)
+        else:
+            h_syn = torch.empty(B, T, 0, device=p_seq.device, dtype=p_seq.dtype)
+
+        causal_mask = make_causal_mask(T, p_seq.device)
+        cur_p, cur_v, cur_syn = p_seq, v_sem, h_syn
+        p_hat_first = p_seq
+        last_gate = None
+        dt = 1.0 / self.n_loops
+
+        for loop_idx in range(self.n_loops):
+            cur_p, cur_v, cur_syn, p_hat, aux = self.shared_block(
+                cur_p, cur_v, cur_syn, prev_err=None, causal_mask=causal_mask, dt=dt, p_obs=p_seq
+            )
+            if loop_idx == 0:
+                p_hat_first = p_hat
+            last_gate = aux["reflection_gate"]
+
+        p_pred = F.normalize(cur_p, dim=-1, eps=1e-6)
+        starmap_3d = self.starmap_scale * torch.tanh(self.starmap_proj(p_pred))
+        return {
+            "p_pred": p_pred,
+            "p_hat": F.normalize(p_hat_first, dim=-1, eps=1e-6),
+            "h_syn": cur_syn,
+            "reflection_gate": last_gate,
+            "starmap_coord_3d": starmap_3d,
+        }
+
+    @torch.no_grad()
+    def rollout(self, init_seq: torch.Tensor, steps: int, max_ctx: int = 24) -> torch.Tensor:
+        """Autoregressive multi-step rollout along the continuous semantic manifold."""
+        self.eval()
+        traj = init_seq.clone()
+        for _ in range(steps):
+            out = self.forward(traj[:, -max_ctx:, :])
+            traj = torch.cat([traj, out["p_pred"][:, -1:, :]], dim=1)
+        return traj
+
+
+class KLM3DPhysics(nn.Module):
+    """Phase-space 3D physical dynamics engine with TOI Householder reflection (v4).
+
+    Core design:
+      1. Velocity-blind smooth inertia branch (base_acc + KLM3DBlock v3) learns continuous
+         fields such as gravity without cheating on boundary walls.
+      2. Scale-invariant dimensionless TOI penetration fraction pen_frac = ReLU(-c) / ||v||
+         triggers crisp reflection gates (g -> 1 on bounce, g -> 0 in free-fall) across
+         1,000+ rollout steps regardless of decaying impact speeds.
+      3. End-to-end learned 5-surface normal basis + generalized inelastic Householder
+         reflection v' = v - (1 + r)(v . n)n preserves tangential momentum exactly.
+      4. 2-pass reflection resolves simultaneous floor + wall corner impacts cleanly.
+      5. Phase-space rollout maintains internal symplectic velocity initialized purely from
+         init_pos, eliminating post-bounce finite-difference sign corruption.
+    """
+
+    def __init__(
+        self,
+        d_hidden: int = 12,
         n_heads: int = 4,
         n_loops: int = 2,
         kernel_size: int = 3,
@@ -183,41 +280,44 @@ class KLM3DPhysics(nn.Module):
         self.floor_z = floor_z
         self.box_xy = box_xy
 
-        # 11 features per step: pos(3) + vel(3) + 5 clearances (floor, +x, -x, +y, -y)
-        self.in_proj = nn.Linear(11, d_hidden)
+        # 1. Smooth inertia branch (operates purely on velocity kinematics, blind to walls)
+        self.vel_in = nn.Linear(3, d_hidden)
         self.shared_block = KLM3DBlock(
             d_sem=d_hidden,
             d_syn=0,
             n_heads=n_heads,
             kernel_size=kernel_size,
             detach_inertia_for_attn=True,
+            use_vel_decay=False,
         )
-
-        # Smooth 3D inertia acceleration head (learns continuous forces like gravity)
+        self.base_acc = nn.Parameter(torch.zeros(3))
         self.coarse_acc_head = nn.Linear(d_hidden, 3)
+        nn.init.zeros_(self.coarse_acc_head.weight)
+        nn.init.zeros_(self.coarse_acc_head.bias)
 
-        # Nonlinear 2-layer collision & reflection MLP:
-        # Input: cur_v (d_hidden) + coarse_clearances (5) + penetrations ReLU(-c) (5) + v_coarse_3d (3)
-        phys_in = d_hidden + 13
-        phys_mid = 24
+        # 2. Scale-invariant collision & 3D Householder reflection head:
+        # Features: pen_frac(5) + dominant surface one-hot(5) + unit velocity dir(3) = 13
+        phys_mid = 20
         self.phys_mlp = nn.Sequential(
-            nn.Linear(phys_in, phys_mid),
+            nn.Linear(13, phys_mid),
             nn.SiLU(),
             nn.Linear(phys_mid, phys_mid),
             nn.SiLU(),
         )
         self.phys_gate_head = nn.Linear(phys_mid, 1)
-        self.phys_normal_head = nn.Linear(phys_mid, 3)
+        # Randomly initialized learnable 5-surface normal basis (learned end-to-end)
+        self.surface_normal_basis = nn.Linear(5, 3, bias=False)
+        self.phys_normal_resid = nn.Linear(phys_mid, 3)
+        nn.init.zeros_(self.phys_normal_resid.weight)
+        nn.init.zeros_(self.phys_normal_resid.bias)
         self.phys_restitution_head = nn.Linear(phys_mid, 1)
-        self.phys_delta_head = nn.Linear(phys_mid, 3)
-        self.alpha_phys = nn.Parameter(torch.zeros(1))
 
-        # Neutral gate init (0.0 -> g=0.5) so normal_head gets immediate gradient on bounce frames
-        nn.init.constant_(self.phys_gate_head.bias, 0.0)
-        nn.init.constant_(self.phys_restitution_head.bias, 2.2)
+        nn.init.constant_(self.phys_gate_head.bias, -4.5)
+        nn.init.constant_(self.phys_restitution_head.bias, 2.0)
+        self.pen_gate_gain = nn.Parameter(torch.tensor(12.0))
 
     def _boundary_clearances(self, pos: torch.Tensor) -> torch.Tensor:
-        """Compute signed clearances to all 5 boundaries: (floor_z, +x, -x, +y, -y)."""
+        """Compute signed clearances to 5 boundaries: (floor_z, +x, -x, +y, -y)."""
         z_floor = self.floor_z if self.floor_z is not None else 0.0
         d_floor = pos[..., 2:3] - z_floor
         if self.box_xy is not None:
@@ -227,13 +327,8 @@ class KLM3DPhysics(nn.Module):
             d_yneg = pos[..., 1:2] + self.box_xy
         else:
             zeros = torch.zeros_like(d_floor)
-            d_xpos, d_xneg, d_ypos, d_yneg = zeros, zeros, zeros, zeros
+            d_xpos = d_xneg = d_ypos = d_yneg = zeros
         return torch.cat([d_floor, d_xpos, d_xneg, d_ypos, d_yneg], dim=-1)
-
-    def _build_features(self, pos: torch.Tensor, vel: torch.Tensor) -> torch.Tensor:
-        """Build 11-dim physical state feature: (pos, vel, 5 boundary clearances)."""
-        clearances = self._boundary_clearances(pos)
-        return torch.cat([pos, vel, clearances], dim=-1)
 
     def _project_bounds(self, pos: torch.Tensor) -> torch.Tensor:
         """Hard symplectic boundary projection (eval only; never zeroes training gradients)."""
@@ -245,77 +340,97 @@ class KLM3DPhysics(nn.Module):
             z = z.clamp_min(self.floor_z)
         return torch.stack([x, y, z], dim=-1)
 
+    def _apply_reflection(
+        self, pos_coarse: torch.Tensor, v_coarse: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Apply one learned 3D inelastic Householder boundary reflection step."""
+        clearances = self._boundary_clearances(pos_coarse.detach())
+        penetrations = F.relu(-clearances)
+        speed = v_coarse.detach().norm(dim=-1, keepdim=True).clamp_min(1e-3)
+        pen_frac = (penetrations / speed).clamp_max(2.0)
+
+        # Isolate dominant penetrating surface so 2-pass reflection resolves corners cleanly
+        dom_idx = penetrations.argmax(dim=-1, keepdim=True)
+        dom_mask = torch.zeros_like(penetrations).scatter_(-1, dom_idx, 1.0)
+        has_pen = (penetrations.sum(dim=-1, keepdim=True) > 1e-7).to(pos_coarse.dtype)
+        dom_pen = (penetrations * dom_mask).sum(dim=-1, keepdim=True)
+        dom_onehot = dom_mask * has_pen
+
+        v_dir = v_coarse.detach() / speed
+        phys_in = torch.cat([pen_frac, dom_onehot, v_dir], dim=-1)
+        phys_h = self.phys_mlp(phys_in)
+
+        pen_active = torch.tanh((dom_pen / speed).clamp_max(2.0) * 8.0)
+        g_phys = torch.sigmoid(self.phys_gate_head(phys_h) + self.pen_gate_gain * pen_active)
+        n_phys = self.surface_normal_basis(dom_onehot) + 0.05 * self.phys_normal_resid(phys_h)
+        r_phys = torch.sigmoid(self.phys_restitution_head(phys_h))
+
+        v_ref = inelastic_householder_reflect(v_coarse, n_phys, r_phys)
+        v_next = (1.0 - g_phys) * v_coarse + g_phys * v_ref
+
+        # Specular position rebound across learned inward normal (equals pos_coarse when pen == 0)
+        n_unit = F.normalize(n_phys, dim=-1, eps=1e-6)
+        inward = torch.where((v_coarse.detach() * n_unit).sum(dim=-1, keepdim=True) <= 0.0, 1.0, -1.0)
+        pos_rebound = pos_coarse + (1.0 + r_phys) * dom_pen * (inward * n_unit)
+        pos_next = (1.0 - g_phys) * pos_coarse + g_phys * pos_rebound
+        return pos_next, v_next, g_phys
+
     def forward(
         self,
         pos_seq: torch.Tensor,
+        vel_seq: Optional[torch.Tensor] = None,
         noise_std: float = 0.0,
     ) -> Dict[str, torch.Tensor]:
-        """Predict next-step 3D positions for every step in pos_seq [B, T, 3]."""
+        """Predict next-step 3D positions and velocities for every step in pos_seq [B, T, 3]."""
         B, T, _ = pos_seq.shape
-        pos_in = pos_seq + torch.randn_like(pos_seq) * noise_std if (self.training and noise_std > 0.0) else pos_seq
-        obs_vel = causal_diff(pos_in)
+        pos_in = (
+            pos_seq + torch.randn_like(pos_seq) * noise_std
+            if (self.training and noise_std > 0.0)
+            else pos_seq
+        )
+        obs_vel = causal_diff(pos_in) if vel_seq is None else vel_seq
 
-        feats = self._build_features(pos_in, obs_vel)
-        p_lat = self.in_proj(feats)
+        p_lat = self.vel_in(obs_vel * 5.0)
         v_lat = causal_diff(p_lat)
-
         causal_mask = make_causal_mask(T, pos_seq.device)
         empty_syn = torch.empty(B, T, 0, device=pos_seq.device, dtype=pos_seq.dtype)
-        prev_err = torch.zeros_like(p_lat)
 
         cur_p, cur_v = p_lat, v_lat
-        p_hat_last = p_lat
-        last_v_hat = v_lat
-
+        dt = 1.0 / self.n_loops
         for _ in range(self.n_loops):
-            cur_p, cur_v, _, p_hat_last, aux = self.shared_block(
-                cur_p, cur_v, empty_syn, prev_err, causal_mask
+            cur_p, cur_v, _, _, _ = self.shared_block(
+                cur_p, cur_v, empty_syn, prev_err=None, causal_mask=causal_mask, dt=dt, p_obs=p_lat
             )
-            last_v_hat = aux["v_hat"]
-            if T > 1:
-                prev_err = F.pad(p_lat[:, 1:, :] - p_hat_last[:, :-1, :].detach(), (0, 0, 1, 0))
-            else:
-                prev_err = torch.zeros_like(p_lat)
 
-        # Step 1: Smooth 3D inertia prediction (gravity / continuous acceleration)
-        a_coarse_3d = self.coarse_acc_head(last_v_hat)
+        # Step 1: Smooth 3D inertia prediction (uniform field + bounded state-dependent forces)
+        a_coarse_3d = self.base_acc + 0.01 * torch.tanh(self.coarse_acc_head(cur_p))
         v_coarse_3d = obs_vel + a_coarse_3d
         pos_coarse = pos_in + v_coarse_3d
 
-        # Step 2: Nonlinear 5-surface penetration detection + direct 3D Householder reflection
-        coarse_clearances = self._boundary_clearances(pos_coarse.detach())
-        penetrations = F.relu(-coarse_clearances)  # 0 in free-fall, >0 on impact surface
-        phys_ctx = torch.cat([cur_v, coarse_clearances, penetrations, v_coarse_3d.detach()], dim=-1)
-        phys_h = self.phys_mlp(phys_ctx)
+        # Step 2: 2-pass learned Householder boundary reflection (resolves floor + wall corners)
+        pos_r1, v_r1, g1 = self._apply_reflection(pos_coarse, v_coarse_3d)
+        pos_r2, v_r2, g2 = self._apply_reflection(pos_r1, v_r1)
+        g_phys = torch.maximum(g1, g2)
 
-        g_phys = torch.sigmoid(self.phys_gate_head(phys_h))           # [B, T, 1]
-        n_phys = self.phys_normal_head(phys_h)                        # [B, T, 3]
-        r_phys = torch.sigmoid(self.phys_restitution_head(phys_h))    # [B, T, 1]
-        delta_phys = self.phys_delta_head(phys_h)                     # [B, T, 3]
-
-        v_ref_3d = r_phys * householder_reflect(v_coarse_3d, n_phys)
-        v_final_3d = (1.0 - g_phys) * v_coarse_3d + g_phys * v_ref_3d + self.alpha_phys * delta_phys
-
-        # Step 3: Symplectic position update
-        # Only hard-clamp during eval/rollout; during training leave unclamped so z < 0 keeps full gradient!
-        pos_raw = pos_in + v_final_3d
-        pos_pred = pos_raw if self.training else self._project_bounds(pos_raw)
-
+        pos_pred = pos_r2 if self.training else self._project_bounds(pos_r2)
         return {
             "pos_pred": pos_pred,
             "pos_coarse": pos_coarse,
-            "vel_pred": v_final_3d,
+            "vel_pred": v_r2,
             "reflection_gate": g_phys,
         }
 
     @torch.no_grad()
-    def rollout(self, init_pos: torch.Tensor, steps: int, max_context: int = 32) -> torch.Tensor:
-        """Autoregressive 3D trajectory rollout starting from init_pos [B, T0, 3]."""
+    def rollout(self, init_pos: torch.Tensor, steps: int, max_context: int = 16) -> torch.Tensor:
+        """Symplectic phase-space rollout carrying internal velocity initialized strictly from init_pos."""
         self.eval()
         traj = init_pos.clone()
+        vel_hist = causal_diff(init_pos)
         for _ in range(steps):
-            ctx = traj[:, -max_context:, :]
-            out = self.forward(ctx)
-            next_p = out["pos_pred"][:, -1:, :]
-            traj = torch.cat([traj, next_p], dim=1)
+            out = self.forward(
+                traj[:, -max_context:, :],
+                vel_seq=vel_hist[:, -max_context:, :],
+            )
+            traj = torch.cat([traj, out["pos_pred"][:, -1:, :]], dim=1)
+            vel_hist = torch.cat([vel_hist, out["vel_pred"][:, -1:, :]], dim=1)
         return traj

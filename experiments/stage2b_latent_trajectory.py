@@ -1,19 +1,8 @@
-"""Stage 2B: Continuous Semantic Manifold (Latent Chunk Trajectory) Benchmark.
+"""Stage 2B (v2): Continuous Semantic Manifold (Latent Chunk Trajectory) Benchmark.
 
-Tests the core KLM hypothesis in its native abstraction layer:
-Instead of predicting noisy discrete token-to-token jumps, real TinyShakespeare text is
-segmented into consecutive semantic chunks and projected onto a leak-free continuous
-latent manifold (TF-IDF + SVD fit strictly on the training split).
-
-Compares parameter-matched (~10k params):
-  - KLMLatentTrajectory: KLM3DBlock (Symplectic Euler + Householder Reflection + Orthogonal Syntax Axis)
-  - TransformerLatentBaseline: Causal Pre-LN Transformer on the exact same continuous latent stream
-
-Metrics on strictly held-out validation scenes:
-  - 1-Step Cosine Similarity & MSE
-  - 8-Step & 16-Step Autoregressive Rollout Cosine Similarity & MSE
-  - Top-5 Latent Retrieval Hit Rate against held-out validation chunks
-  - Reflection Gate g_t activation on Smooth Continuation vs Sharp Semantic Turns
+Uses first-class klm.KLMLatentTrajectory (KLM3DBlock v3 substep symplectic integration +
+intra-block causal error + velocity damping) vs parameter-matched TransformerLatentBaseline
+on strictly leak-free TinyShakespeare continuous semantic chunks (Train-only TF-IDF + SVD).
 """
 
 import argparse
@@ -22,7 +11,7 @@ import re
 import sys
 import urllib.request
 from collections import Counter
-from typing import Dict, List, Tuple
+from typing import List, Tuple
 
 import numpy as np
 
@@ -73,25 +62,19 @@ def load_text(data_path: str, cache_path: str, offline: bool) -> Tuple[str, str]
     return FALLBACK_CORPUS, "offline_fallback"
 
 
-def build_latent_manifold(
+def build_latent_manifold_with_chunks(
     text: str,
     chunk_size: int = 16,
     stride: int = 8,
     max_words: int = 140000,
     tfidf_vocab: int = 1200,
     d_sem: int = 24,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Project real text chunks into a leak-free continuous semantic manifold via Train-only TF-IDF + SVD.
-
-    Returns:
-        train_latents: [N_train, d_sem] float32 unit-norm semantic coordinates
-        val_latents:   [N_val, d_sem] float32 unit-norm semantic coordinates
-    """
+) -> Tuple[np.ndarray, np.ndarray, List[str], List[str]]:
+    """Project real text chunks into a leak-free continuous semantic manifold via Train-only TF-IDF + SVD."""
     words = re.findall(r"[A-Za-z']+", text.lower())
     if max_words > 0 and len(words) > max_words:
         words = words[:max_words]
 
-    # Strict temporal split BEFORE fitting vocabulary, IDF, or SVD (zero val leakage)
     split_word = int(0.88 * len(words))
     train_words, val_words = words[:split_word], words[split_word:]
 
@@ -104,7 +87,6 @@ def build_latent_manifold(
     train_chunks = make_chunks(train_words)
     val_chunks = make_chunks(val_words)
 
-    # Fit vocabulary & IDF strictly on train_chunks
     counts = Counter(train_words)
     vocab = [w for w, _ in counts.most_common(tfidf_vocab)]
     w2i = {w: i for i, w in enumerate(vocab)}
@@ -132,20 +114,35 @@ def build_latent_manifold(
     X_train = chunks_to_tfidf(train_chunks)
     X_val = chunks_to_tfidf(val_chunks)
 
-    # Fit SVD basis strictly on centered X_train (via fast V x V covariance eigendecomposition)
     mean_vec = X_train.mean(axis=0, keepdims=True)
     Xc_train = X_train - mean_vec
     cov = (Xc_train.T @ Xc_train) / max(1, len(Xc_train))
     eigvals, eigvecs = np.linalg.eigh(cov)
     top_idx = np.argsort(eigvals)[::-1][:d_sem]
-    basis = eigvecs[:, top_idx].astype(np.float32)  # [V, d_sem]
+    basis = eigvecs[:, top_idx].astype(np.float32)
 
     def project_unit(X: np.ndarray) -> np.ndarray:
         Z = (X - mean_vec) @ basis
         Z /= np.linalg.norm(Z, axis=1, keepdims=True) + 1e-8
         return Z.astype(np.float32)
 
-    return project_unit(X_train), project_unit(X_val)
+    train_texts = [" ".join(ch) for ch in train_chunks]
+    val_texts = [" ".join(ch) for ch in val_chunks]
+    return project_unit(X_train), project_unit(X_val), train_texts, val_texts
+
+
+def build_latent_manifold(
+    text: str,
+    chunk_size: int = 16,
+    stride: int = 8,
+    max_words: int = 140000,
+    tfidf_vocab: int = 1200,
+    d_sem: int = 24,
+) -> Tuple[np.ndarray, np.ndarray]:
+    train_lat, val_lat, _, _ = build_latent_manifold_with_chunks(
+        text, chunk_size, stride, max_words, tfidf_vocab, d_sem
+    )
+    return train_lat, val_lat
 
 
 def save_stage2b_plot(
@@ -155,12 +152,14 @@ def save_stage2b_plot(
     tf_cos_1: List[float],
     klm_horizon_cos: List[float],
     tf_horizon_cos: List[float],
+    copy_horizon_cos: List[float],
     gate_smooth: float,
     gate_turn: float,
 ) -> None:
     """Save 3-panel Stage 2B latent trajectory diagnostic plot."""
     try:
         import matplotlib
+
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
     except ImportError:
@@ -169,9 +168,8 @@ def save_stage2b_plot(
 
     fig, axes = plt.subplots(1, 3, figsize=(16, 4.8))
 
-    # Panel 1: 1-Step Held-Out Cosine Similarity curve
     ax1 = axes[0]
-    ax1.plot(eval_steps, klm_cos_1, marker="o", lw=2.0, label="KLMLatent", color="tab:green")
+    ax1.plot(eval_steps, klm_cos_1, marker="o", lw=2.0, label="KLMLatent v3", color="tab:green")
     ax1.plot(eval_steps, tf_cos_1, marker="s", lw=2.0, ls="--", label="TransformerLatent", color="tab:blue")
     ax1.set_title("Held-Out 1-Step Semantic Cosine Sim")
     ax1.set_xlabel("Training Step")
@@ -179,18 +177,17 @@ def save_stage2b_plot(
     ax1.grid(True, alpha=0.3)
     ax1.legend()
 
-    # Panel 2: Multi-Step Autoregressive Rollout Decay (Steps 1..16)
     ax2 = axes[1]
     horizons = list(range(1, len(klm_horizon_cos) + 1))
-    ax2.plot(horizons, klm_horizon_cos, marker="o", lw=2.0, label="KLMLatent (Symplectic)", color="tab:green")
+    ax2.plot(horizons, klm_horizon_cos, marker="o", lw=2.0, label="KLMLatent v3 (Symplectic)", color="tab:green")
     ax2.plot(horizons, tf_horizon_cos, marker="s", lw=2.0, ls="--", label="TransformerLatent", color="tab:blue")
+    ax2.plot(horizons, copy_horizon_cos, lw=1.4, ls=":", label="Copy-Last Baseline", color="gray")
     ax2.set_title("Autoregressive Latent Rollout (1-16 Steps)")
     ax2.set_xlabel("Rollout Horizon (Chunks Ahead)")
     ax2.set_ylabel("Cosine Similarity to True Scene")
     ax2.grid(True, alpha=0.3)
     ax2.legend()
 
-    # Panel 3: Reflection Gate on Smooth Continuation vs Sharp Semantic Turns
     ax3 = axes[2]
     ax3.bar(
         ["Smooth\nContinuation", "Sharp\nSemantic Turn"],
@@ -201,11 +198,14 @@ def save_stage2b_plot(
     )
     ax3.set_ylim(0.0, 1.05)
     ax3.set_ylabel("Mean Reflection Gate g_t")
-    ax3.set_title("Reflection Gate vs Semantic Turn")
+    ax3.set_title("Spontaneous Sparse Gate (Zero Penalty)")
     ax3.grid(True, axis="y", alpha=0.3)
 
-    fig.suptitle("KLM Stage 2B — Continuous Semantic Manifold Trajectory (TinyShakespeare)", fontsize=12)
+    fig.suptitle("KLM Stage 2B (v2) — Continuous Semantic Manifold Trajectory (TinyShakespeare)", fontsize=12)
     plt.tight_layout()
+    out_dir = os.path.dirname(os.path.abspath(plot_path))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
     plt.savefig(plot_path, dpi=140)
     plt.close(fig)
     print(f"  [Saved Stage 2B latent plot -> {plot_path}]")
@@ -216,8 +216,7 @@ def run_experiment(args: argparse.Namespace) -> None:
     import torch.nn as nn
     import torch.nn.functional as F
 
-    from klm.block import KLM3DBlock
-    from klm.model import causal_diff, make_causal_mask
+    from klm.model import KLMLatentTrajectory, make_causal_mask
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
@@ -234,69 +233,12 @@ def run_experiment(args: argparse.Namespace) -> None:
     train_lat = torch.tensor(train_np, dtype=torch.float32, device=device)
     val_lat = torch.tensor(val_np, dtype=torch.float32, device=device)
 
-    class KLMLatentTrajectory(nn.Module):
-        """Continuous-manifold KLM operating directly on semantic chunk coordinates."""
-
-        def __init__(self, d_sem: int = 24, d_syn: int = 8, n_heads: int = 4, n_loops: int = 2) -> None:
-            super().__init__()
-            self.d_sem = d_sem
-            self.d_syn = d_syn
-            self.n_loops = n_loops
-            self.max_pos = 64
-            self.syn_init = nn.Linear(d_sem, d_syn)
-            self.pos_syn = nn.Embedding(self.max_pos, d_syn)
-            nn.init.normal_(self.pos_syn.weight, std=0.02)
-            self.shared_block = KLM3DBlock(
-                d_sem=d_sem,
-                d_syn=d_syn,
-                n_heads=n_heads,
-                kernel_size=3,
-                detach_inertia_for_attn=True,
-            )
-
-        def forward(self, p_seq: torch.Tensor) -> Dict[str, torch.Tensor]:
-            _, T, _ = p_seq.shape
-            v_sem = causal_diff(p_seq)
-            pos_ids = torch.arange(T, device=p_seq.device).clamp_max(self.max_pos - 1).unsqueeze(0)
-            h_syn = self.syn_init(p_seq) + self.pos_syn(pos_ids)
-            causal_mask = make_causal_mask(T, p_seq.device)
-            prev_err = torch.zeros_like(p_seq)
-
-            cur_p, cur_v, cur_syn = p_seq, v_sem, h_syn
-            p_hat_last = p_seq
-            last_gate = None
-            for _ in range(self.n_loops):
-                cur_p, cur_v, cur_syn, p_hat_last, aux = self.shared_block(
-                    cur_p, cur_v, cur_syn, prev_err, causal_mask
-                )
-                last_gate = aux["reflection_gate"]
-                if T > 1:
-                    prev_err = F.pad(p_seq[:, 1:, :] - p_hat_last[:, :-1, :].detach(), (0, 0, 1, 0))
-                else:
-                    prev_err = torch.zeros_like(p_seq)
-
-            p_pred = F.normalize(cur_p, dim=-1, eps=1e-6)
-            return {
-                "p_pred": p_pred,
-                "p_hat": F.normalize(p_hat_last, dim=-1, eps=1e-6),
-                "reflection_gate": last_gate,
-            }
-
-        @torch.no_grad()
-        def rollout(self, init_seq: torch.Tensor, steps: int, max_ctx: int = 32) -> torch.Tensor:
-            self.eval()
-            traj = init_seq.clone()
-            for _ in range(steps):
-                out = self.forward(traj[:, -max_ctx:, :])
-                traj = torch.cat([traj, out["p_pred"][:, -1:, :]], dim=1)
-            return traj
-
     class TransformerLatentBaseline(nn.Module):
         """Parameter-matched causal Pre-LN Transformer on continuous semantic vectors."""
 
         def __init__(self, d_sem: int = 24, n_heads: int = 4) -> None:
             super().__init__()
-            self.max_pos = 64
+            self.max_pos = 128
             self.in_proj = nn.Linear(d_sem, d_sem)
             self.pos = nn.Embedding(self.max_pos, d_sem)
             layer = nn.TransformerEncoderLayer(
@@ -319,7 +261,7 @@ def run_experiment(args: argparse.Namespace) -> None:
             return F.normalize(p_seq + self.out_head(h), dim=-1, eps=1e-6)
 
         @torch.no_grad()
-        def rollout(self, init_seq: torch.Tensor, steps: int, max_ctx: int = 32) -> torch.Tensor:
+        def rollout(self, init_seq: torch.Tensor, steps: int, max_ctx: int = 24) -> torch.Tensor:
             self.eval()
             traj = init_seq.clone()
             for _ in range(steps):
@@ -327,17 +269,18 @@ def run_experiment(args: argparse.Namespace) -> None:
                 traj = torch.cat([traj, pred[:, -1:, :]], dim=1)
             return traj
 
-    klm = KLMLatentTrajectory(d_sem=args.d_sem, d_syn=8, n_heads=4, n_loops=2).to(device)
+    klm = KLMLatentTrajectory(d_sem=args.d_sem, d_syn=8, n_heads=4, n_loops=2, max_pos=64).to(device)
     tf = TransformerLatentBaseline(d_sem=args.d_sem, n_heads=4).to(device)
-    klm_params = sum(p.numel() for p in klm.parameters())
+    # Exclude unused starmap_proj from Stage 2B backbone param tally for exact apples-to-apples count
+    klm_core_params = sum(p.numel() for n, p in klm.named_parameters() if not n.startswith("starmap_proj"))
     tf_params = sum(p.numel() for p in tf.parameters())
 
     print(
-        f"[Stage 2B: Continuous Semantic Manifold Trajectory] Source={source_name} | "
+        f"[Stage 2B v2: Continuous Semantic Manifold Trajectory] Source={source_name} | "
         f"Train chunks={len(train_lat):,} | Val chunks={len(val_lat):,} | d_sem={args.d_sem} | Device={device}"
     )
-    print(f"  KLMLatentTrajectory       params: {klm_params:,}")
-    print(f"  TransformerLatentBaseline params: {tf_params:,}")
+    print(f"  KLMLatentTrajectory (core) params: {klm_core_params:,}")
+    print(f"  TransformerLatentBaseline  params: {tf_params:,}")
 
     def sample_windows(src: torch.Tensor, seq_len: int, batch_size: int, gen: torch.Generator | None = None) -> torch.Tensor:
         max_start = len(src) - seq_len - 1
@@ -368,7 +311,6 @@ def run_experiment(args: argparse.Namespace) -> None:
         x_in = win[:, : args.ctx_len]
         y_tgt = win[:, 1 : args.ctx_len + 1]
 
-        # 1. Train KLMLatentTrajectory (1-step + multi-step rollout after step 40)
         klm.train()
         opt_klm.zero_grad()
         out = klm(x_in)
@@ -388,7 +330,6 @@ def run_experiment(args: argparse.Namespace) -> None:
         opt_klm.step()
         sched_klm.step()
 
-        # 2. Train TransformerLatentBaseline (identical 1-step + multi-step rollout)
         tf.train()
         opt_tf.zero_grad()
         pred_tf = tf(x_in)
@@ -427,7 +368,6 @@ def run_experiment(args: argparse.Namespace) -> None:
                 f"Transformer 1-step cos={t_cos:.4f}"
             )
 
-    # Full Multi-Step Autoregressive Rollout Evaluation (1..16 steps) on Held-Out Scenes
     klm.eval()
     tf.eval()
     with torch.no_grad():
@@ -440,7 +380,6 @@ def run_experiment(args: argparse.Namespace) -> None:
         klm_horizon_cos = (klm_roll * gt_future).sum(dim=-1).mean(dim=0).cpu().tolist()
         tf_horizon_cos = (tf_roll * gt_future).sum(dim=-1).mean(dim=0).cpu().tolist()
 
-        # Compare against naive copy-last-state persistence baseline
         last_state = init_ctx[:, -1:, :].expand_as(gt_future)
         copy_horizon_cos = (last_state * gt_future).sum(dim=-1).mean(dim=0).cpu().tolist()
 
@@ -449,12 +388,11 @@ def run_experiment(args: argparse.Namespace) -> None:
         klm_mse_16 = F.mse_loss(klm_roll, gt_future).item()
         tf_mse_16 = F.mse_loss(tf_roll, gt_future).item()
 
-        # Reflection Gate on Smooth Continuation vs Sharp Semantic Turns
         ko_val = klm(val_windows[:, : args.ctx_len])
-        gates_val = ko_val["reflection_gate"].squeeze(-1)  # [B, T]
+        gates_val = ko_val["reflection_gate"].squeeze(-1)
         vel = val_windows[:, 1 : args.ctx_len] - val_windows[:, : args.ctx_len - 1]
         vel_n = F.normalize(vel, dim=-1, eps=1e-6)
-        turn_cos = (vel_n[:, 1:] * vel_n[:, :-1]).sum(dim=-1)  # [B, T-2]
+        turn_cos = (vel_n[:, 1:] * vel_n[:, :-1]).sum(dim=-1)
         g_aligned = gates_val[:, 2:]
         is_turn = turn_cos < 0.0
         gate_turn = g_aligned[is_turn].mean().item() if is_turn.any() else g_aligned.mean().item()
@@ -484,13 +422,14 @@ def run_experiment(args: argparse.Namespace) -> None:
             tf_cos_1_hist,
             klm_horizon_cos,
             tf_horizon_cos,
+            copy_horizon_cos,
             gate_smooth,
             gate_turn,
         )
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Stage 2B: Continuous Semantic Manifold Trajectory Benchmark")
+    p = argparse.ArgumentParser(description="Stage 2B v2: Continuous Semantic Manifold Trajectory Benchmark")
     p.add_argument("--data-path", type=str, default="")
     p.add_argument("--cache-path", type=str, default="data/tinyshakespeare.txt")
     p.add_argument("--offline", action="store_true")
