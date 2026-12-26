@@ -26,9 +26,9 @@ on:
         default: "1000"
         type: string
       stage2_steps:
-        description: "Stage 2 (Tiny Text) training steps"
+        description: "Stage 2 (Real Text) training steps"
         required: false
-        default: "150"
+        default: "250"
         type: string
 
 jobs:
@@ -75,7 +75,7 @@ jobs:
             --rollout-steps "$ROLLOUT" \
             --plot-path stage1_3d_rollout.png | tee stage1.log
 
-      - name: Upload 3D trajectory plot artifact
+      - name: Upload Stage 1 3D trajectory plot artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -83,11 +83,21 @@ jobs:
           path: stage1_3d_rollout.png
           if-no-files-found: ignore
 
-      - name: Stage 2 — Tiny Text Benchmark (MinimalKLM3D vs TinyTransformer)
+      - name: Stage 2 — Real Text Benchmark (MinimalKLM3D vs TinyTransformer)
         run: |
           set -o pipefail
-          STEPS="${{ inputs.stage2_steps || '150' }}"
-          python experiments/stage2_text_tiny.py --steps "$STEPS" | tee stage2.log
+          STEPS="${{ inputs.stage2_steps || '250' }}"
+          python experiments/stage2_text_tiny.py \
+            --steps "$STEPS" \
+            --plot-path stage2_text_analysis.png | tee stage2.log
+
+      - name: Upload Stage 2 text analysis plot artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage2-text-analysis-plot
+          path: stage2_text_analysis.png
+          if-no-files-found: ignore
 
       - name: Stage 3 — 3D Octree Semantic Star-Map Demo
         run: |
@@ -110,7 +120,7 @@ jobs:
             cat stage1.log || true
             echo '```'
             echo ""
-            echo "### Stage 2: Tiny Text"
+            echo "### Stage 2: Real Text (MinimalKLM3D vs TinyTransformer)"
             echo '```text'
             cat stage2.log || true
             echo '```'
