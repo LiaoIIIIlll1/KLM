@@ -1,5 +1,6 @@
 """KLM3D models for unified text/semantic trajectories and pure 3D physical dynamics."""
 
+import math
 from typing import Dict, Optional, Tuple
 
 import torch
@@ -46,9 +47,16 @@ class MinimalKLM3D(nn.Module):
             dropout=config.dropout,
             detach_inertia_for_attn=config.detach_inertia_for_attn,
         )
+        self.max_pos = 128
+        self.pos_syn = nn.Embedding(self.max_pos, config.d_syn) if config.d_syn > 0 else None
+        if self.pos_syn is not None:
+            nn.init.normal_(self.pos_syn.weight, std=0.02)
+
         self.out_norm_sem = nn.LayerNorm(config.d_sem)
         self.out_norm_syn = nn.LayerNorm(config.d_syn) if config.d_syn > 0 else nn.Identity()
         self.tau = nn.Parameter(torch.tensor(float(config.init_temperature)))
+        # Gravitational basin bias (unigram capture radius) per vocabulary node
+        self.vocab_bias = nn.Parameter(torch.zeros(config.vocab_size))
 
         # Optional 3D projection head for routing into an external Octree3DStarMap
         self.starmap_proj = nn.Linear(config.d_sem, 3)
@@ -61,11 +69,12 @@ class MinimalKLM3D(nn.Module):
         return sem, syn, full
 
     def distance_logits(self, pred_full: torch.Tensor, coord_table: torch.Tensor) -> torch.Tensor:
-        """Compute -||pred - E||^2 / tau efficiently via matmul without expanding [B, V, D]."""
+        """Compute -||pred - E||^2 / (sqrt(D) * tau) + b_v efficiently via matmul."""
         pred_sq = (pred_full ** 2).sum(dim=-1, keepdim=True)            # [B, T, 1]
         table_sq = (coord_table ** 2).sum(dim=-1).view(1, 1, -1)        # [1, 1, V]
         sq_dists = (pred_sq + table_sq - 2.0 * torch.matmul(pred_full, coord_table.T)).clamp_min(0.0)
-        return -sq_dists / (F.softplus(self.tau) + 1e-4)
+        scale = math.sqrt(float(coord_table.size(-1)))
+        return -sq_dists / (scale * (F.softplus(self.tau) + 1e-4)) + self.vocab_bias
 
     def forward(
         self,
@@ -77,6 +86,9 @@ class MinimalKLM3D(nn.Module):
         low = self.emb_low(input_ids)
         p_sem = self.emb_sem(low)  # [B, T, d_sem]
         h_syn = self.emb_syn(low)  # [B, T, d_syn]
+        if self.pos_syn is not None:
+            pos_ids = torch.arange(T, device=input_ids.device).clamp_max(self.max_pos - 1).unsqueeze(0)
+            h_syn = h_syn + self.pos_syn(pos_ids)
 
         if self.training and coord_noise_std > 0.0:
             p_sem_in = p_sem + torch.randn_like(p_sem) * coord_noise_std
